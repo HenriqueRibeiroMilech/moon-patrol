@@ -1,12 +1,15 @@
 ;==============================================================================
-; MOON PATROL - MENU, JIPE, CENARIO, NAVES E TEMPO
+; MOON PATROL - MENU, JIPE, CENARIO, NAVES, OBSTACULOS, TIROS E TEMPO
 ;------------------------------------------------------------------------------
 ; Montador : TASM (GUI Turbo Assembler). Codigo 8086 puro (sem 186/286).
 ; Video    : modo 13h (320x200, 256 cores). Os pixels sao escritos no
 ;            segmento A000h somente com enderecamento indireto (ES:[DI]) e
 ;            instrucoes de string (REP STOSB); a INT 10h e usada apenas para
-;            trocar o modo e escrever texto.
-; Teclas   : menu: CIMA/BAIXO e ENTER; jogo: ESQ./DIR. e CIMA para saltar
+;            trocar o modo e escrever texto. Na partida, o quadro e montado
+;            num buffer fora da tela (back_buf) e copiado com REP MOVSW
+;            durante o retraco vertical, eliminando o pisca-pisca.
+; Teclas   : menu: CIMA/BAIXO e ENTER; jogo: ESQ./DIR., CIMA para saltar e
+;            ESPACO para disparar os canhoes frontal e superior;
 ;            ESC volta ao menu (ou sai, na tela inicial)
 ;==============================================================================
 .MODEL SMALL
@@ -23,6 +26,8 @@ TEXT_COLS       EQU 40          ; colunas de texto no modo 13h (fonte 8x8)
 VIDEO_PAGE      EQU 0           ; pagina de video usada pela INT 10h
 MODE_GRAPH      EQU 13h         ; modo grafico 320x200x256
 MODE_TEXT       EQU 03h         ; modo texto 80x25 (volta ao DOS)
+VGA_STATUS      EQU 3DAh        ; porta de status do VGA (leitura com IN)
+VGA_VRETRACE    EQU 08h         ; bit 3 = 1: retraco vertical em andamento
 
 ; --- Cores (paleta padrao do VGA) ---
 COLOR_BG        EQU 00h         ; fundo (preto)
@@ -49,6 +54,18 @@ KEY_LEFT        EQU 4Bh
 KEY_RIGHT       EQU 4Dh
 KEY_ENTER       EQU 1Ch
 KEY_ESC         EQU 01h
+KEY_SPACE       EQU 39h
+
+; --- Estado das teclas (handler proprio da INT 09h, encadeado ao do BIOS) ---
+KBD_INT         EQU 09h         ; interrupcao de hardware do teclado
+KBD_DATA_PORT   EQU 60h         ; porta de dados do teclado (lida com IN)
+DOS_GET_VECTOR  EQU 35h         ; INT 21h: le vetor (AL = int; ES:BX = rotina)
+DOS_SET_VECTOR  EQU 25h         ; INT 21h: grava vetor (AL = int; DS:DX = rotina)
+SCAN_RELEASE    EQU 80h         ; bit 7 do scan code: tecla solta
+SCAN_PREFIX     EQU 0E0h        ; prefixo das teclas estendidas (setas)
+SCAN_CODES      EQU 128         ; entradas da tabela key_state (scan 0..127)
+KEY_PRESSED     EQU 1
+KEY_RELEASED    EQU 0
 
 ; --- Titulo (linhas de texto) ---
 TITLE1_ROW      EQU 1           ; linha inicial de "MOON"
@@ -83,13 +100,15 @@ OBJ_VY          EQU 12          ; velocidade vertical (pixels/quadro)
 OBJ_SPRITE      EQU 14          ; offset do bitmap no DS
 OBJ_TIPO        EQU 16          ; obstaculos: crateras 1..3, rochas 4..7
 OBJ_RESOLVIDO   EQU 18          ; 1 = ja pontuou ou causou perda de vida
-OBJ_TAM         EQU 20          ; bytes de cada registro
+OBJ_HITS        EQU 20          ; rochas: tiros que ainda faltam para destruir
+OBJ_ALCANCE     EQU OBJ_HITS    ; tiro frontal: pixels que ainda pode percorrer
+OBJ_TAM         EQU 22          ; bytes de cada registro
 ATIVO           EQU 1
 INATIVO         EQU 0
 
 ; --- Animacao da tela inicial ---
 FRAME_DELAY_US  EQU 14000       ; duracao de um quadro em microssegundos
-GAME_FRAME_US   EQU 60000       ; tempo para reagir e repetir as setas na partida
+GAME_FRAME_US   EQU 20000       ; pausa extra por quadro na partida (alem do desenho)
 ANIM_SHIPS      EQU 3           ; naves na animacao
 ANIM_SHIP_VX    EQU 1           ; naves: pixels por quadro (esq. -> dir.)
 ANIM_JEEP_VX    EQU 1           ; jipe: pixels por quadro (esq. -> dir.)
@@ -114,6 +133,16 @@ STATUS_H        EQU 15          ; barra de status: linhas 0 .. STATUS_H-1
 TRACK_Y         EQU 193         ; topo da pista amarela (GROUND_H de altura)
 WORD_BYTES      EQU 2           ; bytes de uma word (passo das tabelas DW)
 
+; --- Buffer fora da tela (back_buf, segmento proprio) ---
+; O quadro da partida e montado no buffer e copiado inteiro para a tela,
+; evitando que o monitor mostre objetos apagados ou camadas pela metade.
+; O buffer tem o tamanho da tela (mesmos offsets de CALC_OFFSET); a barra
+; de status nao e copiada, pois o texto da INT 10h vai direto para a tela.
+BUF_BYTES       EQU SCREEN_W * SCREEN_H         ; bytes do buffer
+BUF_FIRST_Y     EQU STATUS_H                    ; primeira linha copiada
+BUF_FIRST_OFS   EQU BUF_FIRST_Y * SCREEN_W      ; offset dessa linha
+BUF_WORDS       EQU (SCREEN_H - BUF_FIRST_Y) * SCREEN_W / WORD_BYTES
+
 ; --- Montanhas (bitmaps em RLE por coluna; ver back_rle / front_rle) ---
 ; A camada da frente se apoia no topo da pista e e desenhada por cima da
 ; do fundo. O fundo fica no topo da regiao das montanhas (linha 100) para
@@ -130,10 +159,27 @@ MOUNT_FRONT_Y   EQU TRACK_Y - MOUNT_FRONT_H     ; linha do topo da frente
 SCROLL_START    EQU 0           ; coluna do bitmap mostrada em x = 0
 SCROLL_SPEED    EQU 1           ; pixels/quadro para a esquerda (menor que as larguras)
 
+; --- Cenario pre-montado (terr_buf, segmento proprio) ---
+; Fundo, frente e pista sao desenhados uma unica vez em terr_buf, com
+; scroll TERR_SCROLL e nas mesmas linhas da tela. A cada quadro,
+; DRAW_TERRAIN apenas copia a janela deslocada com REP MOVSW, sem
+; decodificar o RLE de novo. As duas camadas andam com o mesmo scroll
+; (SCROLL_START/SCROLL_SPEED) e precisam ter a mesma largura.
+TERR_TOP_Y      EQU MOUNT_TOP_Y                 ; primeira linha do cenario
+TERR_ROWS       EQU SCREEN_H - TERR_TOP_Y       ; montanhas + pista
+TERR_FIRST_OFS  EQU TERR_TOP_Y * SCREEN_W       ; offset dessa linha
+TERR_WRAP_X     EQU SCREEN_W - MOUNT_BACK_W     ; coluna do cache = coluna 0 do bitmap
+TERR_SCROLL     EQU 0                           ; scroll usado para montar o cache
+IF MOUNT_FRONT_W NE MOUNT_BACK_W
+    .ERR        ; DRAW_TERRAIN exige camadas com a mesma largura
+ENDIF
+
 ; --- Naves no jogo ---
 SHIP_MAX_GROUP  EQU 3
 SHIP_TYPES      EQU 3
-SHIP_SPEED      EQU 1           ; pixels/quadro para a esquerda
+SHIP_SPEED      EQU 2           ; pixels/quadro para a esquerda; diferente de
+                                ; SCROLL_SPEED para nao parecer presa ao cenario
+                                ; e menor que JEEP_SPEED (exigencia do enunciado)
 SHIP_GAP        EQU 30          ; pixels livres entre os retangulos
 SHIP_STEP_X     EQU SHIP_W + SHIP_GAP
 SHIP_MIN_X      EQU SCREEN_W / 2
@@ -161,6 +207,47 @@ COLOR_CRATER    EQU 2Ah         ; borda laranja
 COLOR_CRATER_DARK EQU 0A2h      ; marrom da borda interna
 COLOR_EARTH     EQU 73h         ; marrom das rochas
 COLOR_ROCK_DARK EQU 0BBh        ; sombra marrom-escura
+ROCK_FIRST      EQU OBST_FIRST + OBJ_TAM        ; rocha do primeiro par
+OBST_PAIR_TAM   EQU 2 * OBJ_TAM                 ; passo entre as rochas
+; Tiros necessarios para destruir cada obstaculo (OBJ_HITS ao gerar)
+ROCK_INDESTR    EQU 0           ; nunca destruida: o tiro so para nela
+CRATER_HITS     EQU ROCK_INDESTR ; crateras ficam abaixo dos tiros
+ROCK1_HITS      EQU ROCK_INDESTR ; rocha 1: precisa ser saltada
+ROCK2_HITS      EQU 1
+ROCK3_HITS      EQU 1
+ROCK4_HITS      EQU 2           ; dois tiros consecutivos
+
+; --- Tiros (registros no fim de game_tab, depois dos obstaculos) ---
+JEEP_OBJS       EQU 1                           ; o jipe e o primeiro registro
+SHIP_FIRST      EQU JEEP_OBJS * OBJ_TAM         ; primeira nave (apos o jipe)
+FSHOT_SLOT      EQU OBST_FIRST + OBST_OBJS * OBJ_TAM ; tiro frontal do jipe
+USHOT_SLOT      EQU FSHOT_SLOT + OBJ_TAM        ; tiro superior do jipe
+SSHOT_FIRST     EQU USHOT_SLOT + OBJ_TAM        ; um tiro por vaga de nave
+SHOT_OBJS       EQU 2 + SHIP_MAX_GROUP
+SHIP_POINTS     EQU 100         ; nave destruida
+; Canhao frontal: 4x2 vermelho, anda para a direita ate FSHOT_RANGE pixels
+FSHOT_W         EQU 4
+FSHOT_H         EQU 2
+FSHOT_SPEED     EQU 5           ; pixels/quadro (FSHOT_RANGE multiplo dele)
+FSHOT_RANGE     EQU 50          ; alcance em pixels
+FSHOT_DY        EQU 4           ; linha do canhao frontal no sprite do jipe
+COLOR_FSHOT     EQU 04h         ; vermelho
+; Canhao superior: amarelo, sobe ate atingir uma nave ou a linha USHOT_MIN_Y
+USHOT_W         EQU 2
+USHOT_H         EQU 4
+USHOT_SPEED     EQU 4           ; pixels/quadro (< SHIP_H: nao atravessa naves)
+USHOT_DX        EQU 5           ; coluna do canhao superior no sprite do jipe
+JEEP_UGUN_Y     EQU 1           ; linha do topo do canhao superior no sprite
+USHOT_DY        EQU JEEP_UGUN_Y - USHOT_H       ; tiro nasce acima do canhao
+USHOT_MIN_Y     EQU STATUS_H    ; linha 15: limite do espaco lunar
+COLOR_USHOT     EQU 0Eh         ; amarelo
+; Tiro das naves: 2x4 branco, desce ate a pista ou ate o jipe
+SSHOT_W         EQU 2
+SSHOT_H         EQU 4
+SSHOT_SPEED     EQU 3           ; pixels/quadro (< JEEP_H: nao atravessa o jipe)
+SSHOT_DX        EQU (SHIP_W - SSHOT_W) / 2      ; centralizado sob a nave
+SHIP_FIRE_CHANCE EQU 45         ; cada nave dispara com chance 1/N por quadro
+COLOR_SSHOT     EQU 0Fh         ; branco
 
 ; --- Relogio e fim de jogo ---
 CS_PER_SECOND   EQU 100
@@ -201,7 +288,8 @@ GAME_TIME       EQU 60          ; duracao da partida em segundos (<= 99)
 PARADO          EQU 0           ; velocidade nula
 JEEP_START_X    EQU 0           ; coluna em que o jipe nasce/renasce
 JEEP_GAME_Y     EQU TRACK_Y - JEEP_H                ; jipe no chao
-JEEP_SPEED      EQU 6           ; permite transpor a rocha durante o salto curto
+JEEP_SPEED      EQU 4           ; pixels/quadro com a seta pressionada (> SHIP_SPEED);
+                                ; no ar ha ~8 quadros: 8*(4+SCROLL_SPEED) >= JEEP_W+ROCK_W
 JEEP_MIN_X      EQU 0
 JEEP_MAX_X      EQU SCREEN_W / 2 - JEEP_W    ; sprite inteiro na metade esquerda
 JUMP_HEIGHT     EQU 15          ; altura maxima acima do chao
@@ -287,6 +375,9 @@ clock_frac      DW 0                            ; fracao de segundo acumulada
 random_seed     DW 0
 last_crater_x   DW 0                            ; X da ultima cratera gerada
 num_buf         DB NUM_MAX_DIGITS + 1 DUP (0)   ; digitos + 0 final
+draw_seg        DW VIDEO_SEG    ; destino de FILL_RECT/DRAW_SPRITE/DRAW_RLE_LAYER
+old_kbd_int     DD 0            ; vetor original da INT 09h (offset, segmento)
+key_state        DB SCAN_CODES DUP (KEY_RELEASED)  ; estado por scan code
 
 ; Sprites: 1 byte por pixel (cor), linha a linha. 0FFh = transparente.
 ; Cores (paleta padrao de 256 cores do VGA):
@@ -422,17 +513,25 @@ spr_rock4     DB TRANSPARENTE,TRANSPARENTE,TRANSPARENTE,TRANSPARENTE,TRANSPARENT
 
 obst_ptrs      DW OFFSET spr_crater1, OFFSET spr_crater2, OFFSET spr_crater3
                DW OFFSET spr_rock1, OFFSET spr_rock2, OFFSET spr_rock3, OFFSET spr_rock4
+; Resistencia de cada tipo (mesmo indice de obst_ptrs): tiros para destruir
+obst_hits      DW CRATER_HITS, CRATER_HITS, CRATER_HITS
+               DW ROCK1_HITS, ROCK2_HITS, ROCK3_HITS, ROCK4_HITS
+
+; Tiros: retangulos de uma cor so (1 byte/pixel, como os demais sprites)
+spr_fshot      DB FSHOT_W * FSHOT_H DUP (COLOR_FSHOT)   ; frontal do jipe
+spr_ushot      DB USHOT_W * USHOT_H DUP (COLOR_USHOT)   ; superior do jipe
+spr_sshot      DB SSHOT_W * SSHOT_H DUP (COLOR_SSHOT)   ; das naves
 
 ; Tabela inicial da animacao: copiada para anim_tab sempre que o menu abre.
-; Campos: ATIVO, X, Y, LARG, ALT, VX, VY, SPRITE, TIPO, RESOLVIDO
+; Campos: ATIVO, X, Y, LARG, ALT, VX, VY, SPRITE, TIPO, RESOLVIDO, HITS
 anim_tab0   DW ATIVO, ANIM_SHIP_X0, ANIM_SHIP_Y
-            DW SHIP_W, SHIP_H, ANIM_SHIP_VX, ANIM_VY, OFFSET spr_ship1, 0, 0
+            DW SHIP_W, SHIP_H, ANIM_SHIP_VX, ANIM_VY, OFFSET spr_ship1, 0, 0, 0
             DW ATIVO, ANIM_SHIP_X0 + ANIM_SHIP_DX, ANIM_SHIP_Y + ANIM_SHIP_DY
-            DW SHIP_W, SHIP_H, ANIM_SHIP_VX, ANIM_VY, OFFSET spr_ship2, 0, 0
+            DW SHIP_W, SHIP_H, ANIM_SHIP_VX, ANIM_VY, OFFSET spr_ship2, 0, 0, 0
             DW ATIVO, ANIM_SHIP_X0 + 2 * ANIM_SHIP_DX, ANIM_SHIP_Y
-            DW SHIP_W, SHIP_H, ANIM_SHIP_VX, ANIM_VY, OFFSET spr_ship3, 0, 0
+            DW SHIP_W, SHIP_H, ANIM_SHIP_VX, ANIM_VY, OFFSET spr_ship3, 0, 0, 0
             DW ATIVO, JEEP_X0, MENU_JEEP_Y
-            DW JEEP_W, JEEP_H, ANIM_JEEP_VX, ANIM_VY, OFFSET spr_jeep, 0, 0
+            DW JEEP_W, JEEP_H, ANIM_JEEP_VX, ANIM_VY, OFFSET spr_jeep, 0, 0, 0
 ANIM_TAB_BYTES  EQU $ - anim_tab0
 ANIM_OBJS       EQU ANIM_TAB_BYTES / OBJ_TAM    ; naves + jipe
 
@@ -1209,11 +1308,12 @@ spr_clock   DB 0FFh,0FFh,0Eh,0Eh,0Eh,0FFh,0FFh
 heart_ptrs  DW OFFSET spr_heart1, OFFSET spr_heart2, OFFSET spr_heart3
 heart_ws    DW HEART1_W, HEART2_W, HEART3_W
 
-; Tabela: jipe, vagas das naves, pares cratera/rocha.
-; Campos: ATIVO, X, Y, LARG, ALT, VX, VY, SPRITE, TIPO, RESOLVIDO
+; Tabela: jipe, vagas das naves, pares cratera/rocha, tiro frontal, tiro
+; superior e um tiro por vaga de nave (os tiros ficam no fim: desenhados por ultimo).
+; Campos: ATIVO, X, Y, LARG, ALT, VX, VY, SPRITE, TIPO, RESOLVIDO, HITS
 game_tab0   DW ATIVO, JEEP_START_X, JEEP_GAME_Y
-            DW JEEP_W, JEEP_H, PARADO, PARADO, OFFSET spr_jeep, 0, 0
-            DW (SHIP_MAX_GROUP + OBST_OBJS) * (OBJ_TAM / WORD_BYTES) DUP (0)
+            DW JEEP_W, JEEP_H, PARADO, PARADO, OFFSET spr_jeep, 0, 0, 0
+            DW (SHIP_MAX_GROUP + OBST_OBJS + SHOT_OBJS) * (OBJ_TAM / WORD_BYTES) DUP (0)
 GAME_TAB_BYTES  EQU $ - game_tab0
 GAME_OBJS       EQU GAME_TAB_BYTES / OBJ_TAM
 
@@ -1221,9 +1321,17 @@ game_tab    DB GAME_TAB_BYTES DUP (?)           ; estado atual dos objetos
 
 ; Molde de um par. O tipo e o sprite sao sorteados ao ocupar a vaga.
 obst_tab0   DW ATIVO, 0, TRACK_Y, CRATER_W, CRATER_H
-            DW -SCROLL_SPEED, PARADO, 0, 0, 0
+            DW -SCROLL_SPEED, PARADO, 0, 0, 0, 0
             DW ATIVO, 0, TRACK_Y - ROCK_H, ROCK_W, ROCK_H
-            DW -SCROLL_SPEED, PARADO, 0, 0, 0
+            DW -SCROLL_SPEED, PARADO, 0, 0, 0, 0
+
+; Moldes dos tiros (X e Y sao definidos por SHOT_SPAWN ao disparar)
+fshot_tab0  DW ATIVO, 0, 0, FSHOT_W, FSHOT_H
+            DW FSHOT_SPEED, PARADO, OFFSET spr_fshot, 0, 0, FSHOT_RANGE
+ushot_tab0  DW ATIVO, 0, 0, USHOT_W, USHOT_H
+            DW PARADO, -USHOT_SPEED, OFFSET spr_ushot, 0, 0, 0
+sshot_tab0  DW ATIVO, 0, 0, SSHOT_W, SSHOT_H
+            DW PARADO, SSHOT_SPEED, OFFSET spr_sshot, 0, 0, 0
 
 ;==============================================================================
 ; CODIGO
@@ -1242,6 +1350,8 @@ MAIN PROC
     cld
     mov  al, MODE_GRAPH
     call SET_MODE
+    call BUILD_TERRAIN          ; cenario decodificado uma unica vez
+    call KBD_INSTALL            ; estado das teclas; o BIOS continua ativo
 main_menu:
     call MENU_RUN               ; AL = opcao escolhida
     cmp  al, OPT_PLAY
@@ -1249,6 +1359,7 @@ main_menu:
     call GAME_RUN
     jmp  main_menu
 main_exit:
+    call KBD_REMOVE             ; devolve a INT 09h original antes de sair
     mov  al, MODE_TEXT
     call SET_MODE
     mov  ax, 4C00h
@@ -1313,6 +1424,8 @@ MENU_RUN ENDP
 ; GAME_RUN
 ; Funcao : atualiza tempo, objetos/salto e terreno; ESC retorna ao menu.
 ;          Tempo ou vidas zerados mostram Game Over antes do retorno.
+;          O quadro e montado em back_buf e so entao copiado para a tela
+;          (PRESENT_BUFFER); a barra de status e desenhada direto na tela.
 ; Entrada: nenhuma
 ; Saida  : estado da partida atualizado (registradores preservados)
 ; Usa    : AX, CX, DI; demais registradores usados pelas rotinas chamadas
@@ -1323,20 +1436,29 @@ GAME_RUN PROC
     call DRAW_GAME_SCREEN
     call FLUSH_KEYS
 gr_frame:
-    call UPDATE_TIME
+    call UPDATE_TIME            ; relogio: desenhado direto na tela
     cmp  [time_left], 0
     je   gr_over
     cmp  [lives], 0
     je   gr_over
-    call GET_KEY_NB             ; AX = tecla ou 0
-    cmp  ah, KEY_ESC
-    je   gr_done
+    ; apaga as posicoes antigas no buffer; o terreno sera restaurado
+    mov  ax, SEG back_buf
+    mov  [draw_seg], ax
     mov  di, OFFSET game_tab
     mov  cx, GAME_OBJS
-    call ERASE_OBJECTS          ; posicoes antigas; o terreno sera restaurado
+    call ERASE_OBJECTS
+    mov  [draw_seg], VIDEO_SEG  ; GAME_STEP atualiza score/vidas na tela
+    call GET_FRAME_KEY          ; AX = tecla do quadro ou 0 (esvazia o buffer)
+    cmp  ah, KEY_ESC
+    je   gr_done
     call GAME_STEP
+    ; monta o quadro novo no buffer: terreno -> objetos
+    mov  ax, SEG back_buf
+    mov  [draw_seg], ax
     call DRAW_TERRAIN           ; recompoe montanhas e pista apagadas
     call DRAW_OBJECTS
+    mov  [draw_seg], VIDEO_SEG
+    call PRESENT_BUFFER         ; mostra o quadro completo de uma vez
     mov  ax, GAME_FRAME_US
     call WAIT_FRAME
     jmp  gr_frame
@@ -1389,10 +1511,14 @@ GAME_INIT ENDP
 ; GAME_STEP
 ; Funcao : define as velocidades pelas setas e controla os limites e o salto.
 ;          MOVE_OBJECTS continua sendo a unica rotina que aplica velocidades.
+;          Seta pressionada (key_state) = JEEP_SPEED pixels a cada quadro,
+;          na mesma base de tempo do terreno e das naves.
 ;          OBJ_VY < 0 = subida; Y = topo e VY = 0 = topo; VY > 0 = descida.
 ;          O topo conta o deslocamento do terreno, mesmo sem seta horizontal.
-;          Move naves/obstaculos, resolve colisoes/pontos e avanca o scroll.
-; Entrada: AH = scan code ou 0; game_tab e variaveis da partida
+;          Move naves/obstaculos/tiros, resolve colisoes/pontos, dispara
+;          (ESPACO e naves) e avanca o scroll.
+; Entrada: AH = scan code lido no quadro ou 0 (garante saltos e tiros de
+;          toque curto); key_state, game_tab e variaveis da partida
 ; Saida  : objetos, salto, scroll, score e vidas atualizados (registradores salvos)
 ; Usa    : CX, DI; AX e usado por MOVE_OBJECTS (tambem preservado)
 ;------------------------------------------------------------------------------
@@ -1400,22 +1526,25 @@ GAME_STEP PROC
     push cx
     push di
     mov  di, OFFSET game_tab
+    ; horizontal: estado real das setas (as duas juntas se anulam)
     mov  word ptr [di + OBJ_VX], PARADO
-    cmp  ah, KEY_LEFT
-    je   gs_left
-    cmp  ah, KEY_RIGHT
-    je   gs_right
+    cmp  [key_state + KEY_LEFT], KEY_PRESSED
+    jne  gs_right
+    sub  word ptr [di + OBJ_VX], JEEP_SPEED
+gs_right:
+    cmp  [key_state + KEY_RIGHT], KEY_PRESSED
+    jne  gs_up
+    add  word ptr [di + OBJ_VX], JEEP_SPEED
+gs_up:
+    ; salto: seta para cima segurada ou lida no buffer neste quadro
     cmp  ah, KEY_UP
+    je   gs_jump_req
+    cmp  [key_state + KEY_UP], KEY_PRESSED
     jne  gs_top
+gs_jump_req:
     cmp  word ptr [di + OBJ_Y], JEEP_GAME_Y
     jne  gs_top                 ; nao inicia outro salto no ar
     mov  word ptr [di + OBJ_VY], -JUMP_SPEED
-    jmp  gs_top
-gs_left:
-    mov  word ptr [di + OBJ_VX], -JEEP_SPEED
-    jmp  gs_top
-gs_right:
-    mov  word ptr [di + OBJ_VX], JEEP_SPEED
 gs_top:
     cmp  word ptr [di + OBJ_Y], JUMP_TOP_Y
     jne  gs_move
@@ -1449,6 +1578,9 @@ gs_ground:
     mov  word ptr [di + OBJ_Y], JEEP_GAME_Y
     mov  word ptr [di + OBJ_VY], PARADO
 gs_done:
+    call SHOTS_STEP             ; tiros ja movidos: alcance, limites e alvos
+    call JEEP_FIRE              ; novos tiros partem das posicoes atuais
+    call SHIPS_FIRE
     call SHIPS_STEP
     add  [back_scroll], SCROLL_SPEED
     cmp  [back_scroll], MOUNT_BACK_W
@@ -1648,6 +1780,10 @@ ob_crater_x:
     shl  si, 1
     mov  si, [obst_ptrs + si]
     mov  [di + OBJ_TAM + OBJ_SPRITE], si
+    mov  si, ax
+    shl  si, 1
+    mov  si, [obst_hits + si]   ; resistencia do tipo sorteado
+    mov  [di + OBJ_TAM + OBJ_HITS], si
     inc  ax
     mov  [di + OBJ_TAM + OBJ_TIPO], ax
 ob_pair_next:
@@ -1688,8 +1824,27 @@ ob_next:
     jmp  ob_done
 ob_hit:
     mov  word ptr [di + OBJ_RESOLVIDO], 1
+    call JEEP_DIE
+ob_done:
+    POP_ALL
+    ret
+OBSTACLES_STEP ENDP
+
+;------------------------------------------------------------------------------
+; JEEP_DIE
+; Funcao : perda de uma vida (obstaculo ou tiro de nave): desconta a vida,
+;          redesenha os coracoes e recoloca o jipe no registro inicial
+;          (X = JEEP_START_X, no chao), cancelando um salto em andamento
+; Entrada: lives, game_tab0 (registro inicial do jipe)
+; Saida  : lives, coracoes, jipe e jump_top_left atualizados (registradores salvos)
+; Usa    : CX, SI, DI (preservados)
+;------------------------------------------------------------------------------
+JEEP_DIE PROC
+    push cx
+    push si
+    push di
     cmp  [lives], 0
-    je   ob_done
+    je   jd_done                ; ja sem vidas: o Game Over encerra a partida
     dec  [lives]
     call DRAW_LIVES
     mov  si, OFFSET game_tab0
@@ -1697,10 +1852,255 @@ ob_hit:
     mov  cx, OBJ_TAM
     call COPY_BYTES             ; restaura somente o registro inicial do jipe
     mov  [jump_top_left], 0
-ob_done:
+jd_done:
+    pop  di
+    pop  si
+    pop  cx
+    ret
+JEEP_DIE ENDP
+
+;------------------------------------------------------------------------------
+; FIND_HIT
+; Funcao : procura o primeiro objeto ativo de uma lista cujo retangulo se
+;          sobrepoe ao do objeto SI (RECT_HIT com retangulos completos).
+;          Os alvos podem estar intercalados na tabela (passo em BP).
+; Entrada: SI = objeto que atinge (DS), DI = primeiro alvo,
+;          CX = quantidade de alvos, BP = bytes entre um alvo e o proximo
+; Saida  : CF = 1 e DI = alvo atingido; CF = 0 e DI preservado se nenhum
+; Usa    : CX, DX (preservados)
+;------------------------------------------------------------------------------
+FIND_HIT PROC
+    push cx
+    push dx
+    push di
+    xor  dx, dx                 ; sem extensao inferior
+    jcxz fh_none
+fh_next:
+    cmp  word ptr [di + OBJ_ATIVO], INATIVO
+    je   fh_skip
+    call RECT_HIT
+    jc   fh_hit
+fh_skip:
+    add  di, bp
+    loop fh_next
+fh_none:
+    pop  di                     ; nenhum alvo: devolve o DI original
+    pop  dx
+    pop  cx
+    clc
+    ret
+fh_hit:
+    pop  dx                     ; descarta o DI salvo (DI = alvo)
+    pop  dx
+    pop  cx
+    stc
+    ret
+FIND_HIT ENDP
+
+;------------------------------------------------------------------------------
+; SHOT_SPAWN
+; Funcao : ocupa uma vaga de tiro, se estiver livre, copiando o molde do
+;          tiro e definindo a posicao inicial (um tiro por vaga no ar)
+; Entrada: SI = molde (OBJ_TAM bytes no DS), DI = vaga em game_tab,
+;          AX = x inicial, BX = y inicial
+; Saida  : vaga preenchida se estava INATIVA; senao nada muda
+;          (registradores preservados)
+; Usa    : CX (preservado)
+;------------------------------------------------------------------------------
+SHOT_SPAWN PROC
+    push cx
+    cmp  word ptr [di + OBJ_ATIVO], INATIVO
+    jne  ssp_done               ; tiro anterior ainda no ar
+    mov  cx, OBJ_TAM
+    call COPY_BYTES
+    mov  [di + OBJ_X], ax
+    mov  [di + OBJ_Y], bx
+ssp_done:
+    pop  cx
+    ret
+SHOT_SPAWN ENDP
+
+;------------------------------------------------------------------------------
+; JEEP_FIRE
+; Funcao : com ESPACO, dispara ao mesmo tempo o canhao frontal (a direita do
+;          jipe, na linha FSHOT_DY) e o superior (acima do canhao do teto).
+;          Cada canhao so dispara quando o seu tiro anterior terminou.
+; Entrada: AH = scan code do quadro ou 0; key_state; game_tab (jipe)
+; Saida  : vagas FSHOT_SLOT/USHOT_SLOT atualizadas (registradores preservados)
+; Usa    : AX, BX, SI, DI (preservados)
+;------------------------------------------------------------------------------
+JEEP_FIRE PROC
+    push ax
+    push bx
+    push si
+    push di
+    cmp  ah, KEY_SPACE
+    je   jf_fire                ; toque lido no buffer neste quadro
+    cmp  [key_state + KEY_SPACE], KEY_PRESSED
+    jne  jf_done                ; ESPACO solto
+jf_fire:
+    ; canhao frontal
+    mov  ax, word ptr [game_tab + OBJ_X]
+    add  ax, JEEP_W
+    mov  bx, word ptr [game_tab + OBJ_Y]
+    add  bx, FSHOT_DY
+    mov  si, OFFSET fshot_tab0
+    mov  di, OFFSET game_tab + FSHOT_SLOT
+    call SHOT_SPAWN
+    ; canhao superior
+    mov  ax, word ptr [game_tab + OBJ_X]
+    add  ax, USHOT_DX
+    mov  bx, word ptr [game_tab + OBJ_Y]
+    add  bx, USHOT_DY
+    mov  si, OFFSET ushot_tab0
+    mov  di, OFFSET game_tab + USHOT_SLOT
+    call SHOT_SPAWN
+jf_done:
+    pop  di
+    pop  si
+    pop  bx
+    pop  ax
+    ret
+JEEP_FIRE ENDP
+
+;------------------------------------------------------------------------------
+; SHIPS_FIRE
+; Funcao : cada nave ativa e inteira na tela, cujo tiro anterior terminou,
+;          dispara para baixo com chance 1/SHIP_FIRE_CHANCE por quadro.
+;          A nave i usa a vaga de tiro i (SSHOT_FIRST + i * OBJ_TAM).
+; Entrada: game_tab (naves e tiros), random_seed
+; Saida  : tiros das naves e semente atualizados (registradores preservados)
+; Usa    : AX, BX, CX, SI, DI (preservados)
+;------------------------------------------------------------------------------
+SHIPS_FIRE PROC
+    push ax
+    push bx
+    push cx
+    push si
+    push di
+    mov  bx, OFFSET game_tab + SHIP_FIRST   ; BX = nave
+    mov  di, OFFSET game_tab + SSHOT_FIRST  ; DI = tiro da nave
+    mov  cx, SHIP_MAX_GROUP
+sf_next:
+    cmp  word ptr [bx + OBJ_ATIVO], INATIVO
+    je   sf_skip
+    cmp  word ptr [di + OBJ_ATIVO], INATIVO
+    jne  sf_skip                ; tiro desta nave ainda no ar
+    mov  ax, [bx + OBJ_X]
+    cmp  ax, 0
+    jl   sf_skip                ; so dispara com a nave inteira na tela
+    cmp  ax, SCREEN_W - SHIP_W
+    jg   sf_skip
+    push cx
+    mov  cx, SHIP_FIRE_CHANCE
+    call RANDOM_RANGE           ; AX = 0 .. SHIP_FIRE_CHANCE - 1
+    pop  cx
+    or   ax, ax
+    jnz  sf_skip
+    push bx
+    mov  ax, [bx + OBJ_X]
+    add  ax, SSHOT_DX           ; centralizado sob a nave
+    mov  bx, [bx + OBJ_Y]
+    add  bx, SHIP_H             ; logo abaixo da nave
+    mov  si, OFFSET sshot_tab0
+    call SHOT_SPAWN
+    pop  bx
+sf_skip:
+    add  bx, OBJ_TAM
+    add  di, OBJ_TAM
+    loop sf_next
+    pop  di
+    pop  si
+    pop  cx
+    pop  bx
+    pop  ax
+    ret
+SHIPS_FIRE ENDP
+
+;------------------------------------------------------------------------------
+; SHOTS_STEP
+; Funcao : trata os tiros ja movidos por MOVE_OBJECTS:
+;          - frontal: termina apos FSHOT_RANGE pixels ou na primeira rocha;
+;            a rocha perde um tiro de resistencia (ROCK_INDESTR nao perde) e,
+;            destruida, rende OBST_POINTS se ainda nao estava resolvida;
+;          - superior: termina acima de USHOT_MIN_Y ou na primeira nave, que
+;            e destruida e rende SHIP_POINTS;
+;          - naves: terminam na pista ou no jipe, que perde uma vida.
+; Entrada: game_tab, score, lives
+; Saida  : tiros, alvos, score, vidas e barra atualizados (registradores salvos)
+; Usa    : AX, CX, SI, DI, BP (preservados); DX e BX via RECT_HIT (preservados)
+;------------------------------------------------------------------------------
+SHOTS_STEP PROC
+    PUSH_ALL
+    ; --- tiro frontal do jipe ---
+    mov  si, OFFSET game_tab + FSHOT_SLOT
+    cmp  word ptr [si + OBJ_ATIVO], INATIVO
+    je   sh_up
+    sub  word ptr [si + OBJ_ALCANCE], FSHOT_SPEED
+    jl   sh_front_off           ; ja percorreu FSHOT_RANGE pixels
+    mov  di, OFFSET game_tab + ROCK_FIRST
+    mov  cx, OBST_PAIRS
+    mov  bp, OBST_PAIR_TAM
+    call FIND_HIT               ; DI = rocha atingida
+    jnc  sh_up
+    mov  word ptr [si + OBJ_ATIVO], INATIVO     ; o tiro para na rocha
+    cmp  word ptr [di + OBJ_HITS], ROCK_INDESTR
+    je   sh_up                  ; rocha 1: indestrutivel
+    dec  word ptr [di + OBJ_HITS]
+    jnz  sh_up                  ; rocha 4: falta mais um tiro
+    mov  word ptr [di + OBJ_ATIVO], INATIVO     ; rocha destruida
+    cmp  word ptr [di + OBJ_RESOLVIDO], 0
+    jne  sh_up                  ; ja pontuou ou ja tirou vida
+    mov  word ptr [di + OBJ_RESOLVIDO], 1
+    add  [score], OBST_POINTS
+    call DRAW_SCORE
+    jmp  sh_up
+sh_front_off:
+    mov  word ptr [si + OBJ_ATIVO], INATIVO
+sh_up:
+    ; --- tiro superior do jipe ---
+    mov  si, OFFSET game_tab + USHOT_SLOT
+    cmp  word ptr [si + OBJ_ATIVO], INATIVO
+    je   sh_ships
+    cmp  word ptr [si + OBJ_Y], USHOT_MIN_Y
+    jl   sh_up_off              ; passou do limite do espaco lunar
+    mov  di, OFFSET game_tab + SHIP_FIRST
+    mov  cx, SHIP_MAX_GROUP
+    mov  bp, OBJ_TAM
+    call FIND_HIT               ; DI = nave atingida
+    jnc  sh_ships
+    mov  word ptr [di + OBJ_ATIVO], INATIVO     ; nave destruida
+    add  [score], SHIP_POINTS
+    call DRAW_SCORE
+sh_up_off:
+    mov  word ptr [si + OBJ_ATIVO], INATIVO
+sh_ships:
+    ; --- tiros das naves ---
+    mov  si, OFFSET game_tab + SSHOT_FIRST
+    mov  cx, SHIP_MAX_GROUP
+    mov  bp, OBJ_TAM
+sh_ship_shot:
+    cmp  word ptr [si + OBJ_ATIVO], INATIVO
+    je   sh_ship_next
+    mov  ax, [si + OBJ_Y]
+    add  ax, [si + OBJ_ALT]
+    cmp  ax, TRACK_Y
+    jge  sh_ship_off            ; extremidade inferior chegou a pista
+    push cx
+    mov  di, OFFSET game_tab    ; alvo: o jipe
+    mov  cx, JEEP_OBJS
+    call FIND_HIT
+    pop  cx
+    jnc  sh_ship_next
+    call JEEP_DIE
+sh_ship_off:
+    mov  word ptr [si + OBJ_ATIVO], INATIVO
+sh_ship_next:
+    add  si, OBJ_TAM
+    loop sh_ship_shot
     POP_ALL
     ret
-OBSTACLES_STEP ENDP
+SHOTS_STEP ENDP
 
 ;------------------------------------------------------------------------------
 ; UPDATE_TIME
@@ -1787,45 +2187,111 @@ GAME_OVER ENDP
 ;------------------------------------------------------------------------------
 ; DRAW_GAME_SCREEN
 ; Funcao : desenha a tela de jogo completa, na ordem
-;          terreno -> objetos -> barra de status
+;          terreno -> objetos (no buffer, copiado para a tela) -> barra de status
 ; Entrada: estado da partida e game_tab
-; Saida  : nenhuma
+; Saida  : nenhuma (registradores preservados; [draw_seg] volta a VIDEO_SEG)
 ;------------------------------------------------------------------------------
 DRAW_GAME_SCREEN PROC
+    push ax
     push cx
     push di
-    call CLEAR_SCREEN
+    call CLEAR_SCREEN           ; tela: limpa tambem a area da barra de status
+    mov  ax, SEG back_buf
+    mov  [draw_seg], ax
+    call CLEAR_SCREEN           ; buffer: ceu preto, sem restos da partida anterior
     call DRAW_TERRAIN
     mov  di, OFFSET game_tab
     mov  cx, GAME_OBJS
     call DRAW_OBJECTS
-    call DRAW_STATUS
+    mov  [draw_seg], VIDEO_SEG
+    call PRESENT_BUFFER
+    call DRAW_STATUS            ; texto e coracoes direto na tela
     pop  di
     pop  cx
+    pop  ax
     ret
 DRAW_GAME_SCREEN ENDP
 
 ;------------------------------------------------------------------------------
-; DRAW_TERRAIN
-; Funcao : recompoe montanhas, ceu e pista: o fundo pinta transparencias de
-;          preto; a frente preserva o fundo, cobrindo o restante ate a pista.
-; Entrada: [back_scroll], [front_scroll] = coluna de cada bitmap em x = 0
-; Saida  : nenhuma
+; BUILD_TERRAIN
+; Funcao : monta uma unica vez o cenario completo em terr_buf, com scroll
+;          TERR_SCROLL: o fundo pinta transparencias de preto; a frente
+;          preserva o fundo, cobrindo o restante ate a pista; por fim a pista.
+; Entrada: nenhuma
+; Saida  : terr_buf preenchido nas linhas TERR_TOP_Y .. SCREEN_H-1
+;          (registradores e [draw_seg] preservados)
 ;------------------------------------------------------------------------------
-DRAW_TERRAIN PROC
+BUILD_TERRAIN PROC
     PUSH_ALL
+    push [draw_seg]
+    mov  ax, SEG terr_buf
+    mov  [draw_seg], ax         ; as rotinas de desenho escrevem no cache
     mov  bx, OFFSET back_cols
-    mov  ax, [back_scroll]
+    mov  ax, TERR_SCROLL
     mov  dx, MOUNT_BACK_Y
     mov  cl, COLOR_BG
     call DRAW_RLE_LAYER
     mov  bx, OFFSET front_cols
-    mov  ax, [front_scroll]
+    mov  ax, TERR_SCROLL
     mov  dx, MOUNT_FRONT_Y
     mov  cl, TRANSPARENTE
     call DRAW_RLE_LAYER
     mov  bx, TRACK_Y
-    call DRAW_GROUND            ; recompoe a pista apagada pelas crateras
+    call DRAW_GROUND
+    pop  [draw_seg]
+    POP_ALL
+    ret
+BUILD_TERRAIN ENDP
+
+;------------------------------------------------------------------------------
+; DRAW_TERRAIN
+; Funcao : recompoe montanhas, ceu e pista (apagando crateras e posicoes
+;          antigas) copiando de terr_buf a janela do scroll atual.
+;          O cache tem as colunas 0..SCREEN_W-1 do bitmap repetido; para o
+;          scroll s, cada linha recebe duas partes com REP MOVSW:
+;            cache[s .. SCREEN_W-1]               -> x = 0 .. SCREEN_W-1-s
+;            cache[TERR_WRAP_X .. TERR_WRAP_X+s-1] -> x = SCREEN_W-s .. SCREEN_W-1
+;          (a coluna TERR_WRAP_X do cache repete a coluna 0 do bitmap)
+; Entrada: [back_scroll] (= [front_scroll]), [draw_seg] = destino
+; Saida  : nenhuma (registradores preservados)
+; Usa    : AX, BX, CX, DX, SI, DI, BP, DS, ES (todos restaurados)
+;------------------------------------------------------------------------------
+DRAW_TERRAIN PROC
+    PUSH_ALL
+    push ds
+    push es
+    mov  ax, [draw_seg]
+    mov  es, ax                 ; ES:DI = destino (tela ou buffer)
+    mov  bx, [back_scroll]      ; BX = s (lido antes de trocar o DS)
+    mov  ax, SEG terr_buf
+    mov  ds, ax                 ; DS:SI = cache do cenario
+    mov  bp, TERR_FIRST_OFS     ; BP = inicio da linha atual
+    mov  dx, TERR_ROWS          ; DX = linhas restantes
+    cld
+dt_row:
+    ; parte 1: SCREEN_W - s bytes a partir da coluna s do cache
+    mov  si, bp
+    add  si, bx
+    mov  di, bp
+    mov  cx, SCREEN_W
+    sub  cx, bx
+    shr  cx, 1                  ; CX = words, CF = byte que sobra
+    rep  movsw
+    adc  cx, cx                 ; CX = 0 + CF
+    rep  movsb
+    ; parte 2: s bytes a partir da coluna TERR_WRAP_X (DI ja esta no lugar)
+    mov  si, bp
+    add  si, TERR_WRAP_X
+    mov  cx, bx
+    shr  cx, 1
+    rep  movsw
+    adc  cx, cx
+    rep  movsb
+    add  bp, SCREEN_W           ; proxima linha
+    dec  dx
+    jnz  dt_row
+    pop  es
+    pop  ds
     POP_ALL
     ret
 DRAW_TERRAIN ENDP
@@ -2291,7 +2757,7 @@ CLIP_H ENDP
 ; FILL_RECT
 ; Funcao : pinta um retangulo de uma cor (REP STOSB), com recorte horizontal
 ; Entrada: AX = x (com sinal), BX = y, CX = largura, DX = altura,
-;          BP = cor (byte baixo)
+;          BP = cor (byte baixo), [draw_seg] = segmento de destino
 ; Saida  : nenhuma
 ;------------------------------------------------------------------------------
 FILL_RECT PROC
@@ -2307,7 +2773,7 @@ FILL_RECT PROC
     call CALC_OFFSET            ; DI = inicio na memoria de video
     mov  bx, dx                 ; BX = linhas restantes
     mov  dx, cx                 ; DX = largura visivel
-    mov  ax, VIDEO_SEG
+    mov  ax, [draw_seg]         ; tela ou buffer
     mov  es, ax
     mov  ax, bp                 ; AL = cor
     cld
@@ -2329,7 +2795,7 @@ FILL_RECT ENDP
 ; Funcao : desenha um sprite (1 byte/pixel) pulando a cor TRANSPARENTE,
 ;          com recorte horizontal. Nao faz recorte vertical.
 ; Entrada: SI = endereco do sprite (DS), AX = x (com sinal), BX = y,
-;          CX = largura, DX = altura
+;          CX = largura, DX = altura, [draw_seg] = segmento de destino
 ; Saida  : nenhuma
 ;------------------------------------------------------------------------------
 DRAW_SPRITE PROC
@@ -2349,7 +2815,7 @@ DRAW_SPRITE PROC
     call CALC_OFFSET            ; DI = inicio na memoria de video
     mov  bx, dx                 ; BX = linhas restantes
     mov  dx, cx                 ; DX = largura visivel
-    mov  ax, VIDEO_SEG
+    mov  ax, [draw_seg]         ; tela ou buffer
     mov  es, ax
     cld
 dsp_row:
@@ -2403,7 +2869,8 @@ CLEAR_SCREEN ENDP
 ; Entrada: BX = tabela de colunas da camada (DW, offsets no DS),
 ;          AX = scroll (coluna do bitmap mostrada em x = 0; 0 .. largura-1),
 ;          DX = linha do topo da camada,
-;          CL = cor do ceu ou TRANSPARENTE para preservar a camada anterior
+;          CL = cor do ceu ou TRANSPARENTE para preservar a camada anterior,
+;          [draw_seg] = segmento de destino
 ; Saida  : nenhuma
 ;------------------------------------------------------------------------------
 DRAW_RLE_LAYER PROC
@@ -2418,7 +2885,7 @@ DRAW_RLE_LAYER PROC
     call CALC_OFFSET            ; DI = offset de video de (0, topo)
     pop  bx
     mov  bp, di                 ; BP = topo da coluna atual da tela
-    mov  ax, VIDEO_SEG
+    mov  ax, [draw_seg]         ; tela ou buffer
     mov  es, ax
     pop  ax
     mov  ah, al                 ; AH = reposicao; LODSB altera somente AL
@@ -2457,6 +2924,46 @@ rl_next:
     POP_ALL
     ret
 DRAW_RLE_LAYER ENDP
+
+;------------------------------------------------------------------------------
+; PRESENT_BUFFER
+; Funcao : espera o inicio do retraco vertical e copia o quadro montado em
+;          back_buf (linhas BUF_FIRST_Y .. SCREEN_H-1) para a memoria de
+;          video com REP MOVSW. O monitor so recebe quadros completos.
+;          A barra de status (acima de BUF_FIRST_Y) nao e copiada.
+; Entrada: back_buf com o quadro pronto
+; Saida  : nenhuma (registradores preservados)
+; Usa    : AX, CX, DX, SI, DI, DS, ES (todos restaurados)
+;------------------------------------------------------------------------------
+PRESENT_BUFFER PROC
+    PUSH_ALL
+    push ds
+    push es
+    ; sincronia: termina um retraco em andamento e espera o proximo comecar
+    mov  dx, VGA_STATUS
+pb_wait_end:
+    in   al, dx
+    test al, VGA_VRETRACE
+    jnz  pb_wait_end
+pb_wait_start:
+    in   al, dx
+    test al, VGA_VRETRACE
+    jz   pb_wait_start
+    ; copia DS:SI (buffer) -> ES:DI (tela), mesmo offset nos dois segmentos
+    mov  ax, VIDEO_SEG
+    mov  es, ax
+    mov  ax, SEG back_buf
+    mov  ds, ax
+    mov  si, BUF_FIRST_OFS
+    mov  di, si
+    mov  cx, BUF_WORDS
+    cld
+    rep  movsw
+    pop  es
+    pop  ds
+    POP_ALL
+    ret
+PRESENT_BUFFER ENDP
 
 ;==============================================================================
 ; ROTINAS GENERICAS DE TEXTO (INT 10h)
@@ -2654,6 +3161,134 @@ gk_none:
 GET_KEY_NB ENDP
 
 ;------------------------------------------------------------------------------
+; GET_FRAME_KEY
+; Funcao : le todas as teclas pendentes sem esperar e escolhe uma para o
+;          quadro. Esvaziar o buffer evita que a repeticao do BIOS acumule
+;          teclas e o jipe continue andando depois de soltar a seta.
+;          Prioridade: ESC (retorna na hora) > CIMA > tecla mais recente.
+; Entrada: nenhuma
+; Saida  : AX = 0 se nao ha tecla; senao AH = scan code, AL = ASCII
+; Usa    : AX (saida); BX preservado
+;------------------------------------------------------------------------------
+GET_FRAME_KEY PROC
+    push bx
+    xor  bx, bx                 ; BX = tecla escolhida (0 = nenhuma)
+gfk_next:
+    call GET_KEY_NB
+    or   ax, ax
+    jz   gfk_done               ; buffer vazio
+    cmp  ah, KEY_ESC
+    je   gfk_keep               ; ESC: devolve sem ler o restante
+    cmp  bh, KEY_UP
+    je   gfk_next               ; salto ja pedido neste quadro: mantem
+    mov  bx, ax                 ; senao fica a tecla mais recente
+    jmp  gfk_next
+gfk_keep:
+    mov  bx, ax
+gfk_done:
+    mov  ax, bx
+    pop  bx
+    ret
+GET_FRAME_KEY ENDP
+
+;------------------------------------------------------------------------------
+; KBD_INSTALL
+; Funcao : guarda o vetor atual da INT 09h (INT 21h/35h) e instala KBD_ISR
+;          (INT 21h/25h). A tabela key_state comeca com todas as teclas soltas.
+; Entrada: nenhuma
+; Saida  : old_kbd_int = vetor original (registradores preservados)
+; Usa    : AX, BX, CX, DX, DI, ES (todos restaurados)
+;------------------------------------------------------------------------------
+KBD_INSTALL PROC
+    PUSH_ALL
+    push es
+    ; zera a tabela de estado (ES = DS para o STOSB)
+    mov  ax, ds
+    mov  es, ax
+    mov  di, OFFSET key_state
+    mov  cx, SCAN_CODES
+    mov  al, KEY_RELEASED
+    cld
+    rep  stosb
+    ; guarda o vetor original
+    mov  ah, DOS_GET_VECTOR
+    mov  al, KBD_INT
+    int  21h                    ; ES:BX = rotina atual
+    mov  word ptr [old_kbd_int], bx
+    mov  word ptr [old_kbd_int + WORD_BYTES], es
+    ; instala o handler (DS:DX = CS:KBD_ISR)
+    push ds
+    mov  ax, cs
+    mov  ds, ax
+    mov  dx, OFFSET KBD_ISR
+    mov  ah, DOS_SET_VECTOR
+    mov  al, KBD_INT
+    int  21h
+    pop  ds
+    pop  es
+    POP_ALL
+    ret
+KBD_INSTALL ENDP
+
+;------------------------------------------------------------------------------
+; KBD_REMOVE
+; Funcao : restaura o vetor original da INT 09h guardado por KBD_INSTALL
+; Entrada: old_kbd_int
+; Saida  : nenhuma (registradores preservados)
+; Usa    : AX, DX, DS (restaurados)
+;------------------------------------------------------------------------------
+KBD_REMOVE PROC
+    push ax
+    push dx
+    push ds
+    lds  dx, [old_kbd_int]      ; DS:DX = rotina original
+    mov  ah, DOS_SET_VECTOR
+    mov  al, KBD_INT
+    int  21h
+    pop  ds
+    pop  dx
+    pop  ax
+    ret
+KBD_REMOVE ENDP
+
+;------------------------------------------------------------------------------
+; KBD_ISR
+; Funcao : rotina da INT 09h. Le o scan code na porta do teclado, marca a
+;          tecla como pressionada ou solta em key_state e encadeia o handler
+;          original (que coloca a tecla no buffer do BIOS e envia o EOI).
+;          O prefixo das teclas estendidas (E0h) e ignorado.
+; Entrada: interrupcao de hardware (DS desconhecido)
+; Saida  : key_state atualizado (registradores e flags preservados)
+; Usa    : AX, BX, DS (restaurados)
+;------------------------------------------------------------------------------
+KBD_ISR PROC FAR
+    push ax
+    push bx
+    push ds
+    mov  ax, @data
+    mov  ds, ax
+    in   al, KBD_DATA_PORT      ; AL = scan code (bit 7 = soltura)
+    cmp  al, SCAN_PREFIX
+    je   ki_chain
+    mov  bl, al
+    and  bl, SCAN_CODES - 1     ; BL = scan code sem o bit de soltura
+    xor  bh, bh
+    mov  ah, KEY_PRESSED
+    test al, SCAN_RELEASE
+    jz   ki_store
+    mov  ah, KEY_RELEASED
+ki_store:
+    mov  [key_state + bx], ah    ; enderecamento indireto pela tabela
+ki_chain:
+    pushf                       ; simula INT para o handler original
+    call dword ptr [old_kbd_int]
+    pop  ds
+    pop  bx
+    pop  ax
+    iret
+KBD_ISR ENDP
+
+;------------------------------------------------------------------------------
 ; WAIT_KEY
 ; Funcao : espera uma tecla
 ; Entrada: nenhuma
@@ -2680,5 +3315,17 @@ fk_next:
     pop  ax
     ret
 FLUSH_KEYS ENDP
+
+;==============================================================================
+; BUFFERS FORA DA TELA (segmentos proprios: nao cabem junto com o .DATA)
+; Ambos usam os mesmos offsets da tela (y*320 + x).
+;==============================================================================
+BUF_SEG     SEGMENT PARA PRIVATE 'FAR_BSS'
+back_buf        DB BUF_BYTES DUP (?)    ; quadro da partida montado fora da tela
+BUF_SEG     ENDS
+
+TERR_SEG    SEGMENT PARA PRIVATE 'FAR_BSS'
+terr_buf        DB BUF_BYTES DUP (?)    ; cenario montado uma vez (BUILD_TERRAIN)
+TERR_SEG    ENDS
 
 END MAIN
