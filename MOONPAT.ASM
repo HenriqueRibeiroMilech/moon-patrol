@@ -2,12 +2,10 @@
 ; MOON PATROL - MENU, JIPE, CENARIO, NAVES, OBSTACULOS, TIROS E TEMPO
 ;------------------------------------------------------------------------------
 ; Montador : TASM (GUI Turbo Assembler). Codigo 8086 puro (sem 186/286).
-; Video    : modo 13h (320x200, 256 cores). Os pixels sao escritos no
-;            segmento A000h somente com enderecamento indireto (ES:[DI]) e
-;            instrucoes de string (REP STOSB); a INT 10h e usada apenas para
-;            trocar o modo e escrever texto. Na partida, o quadro e montado
-;            num buffer fora da tela (back_buf) e copiado com REP MOVSW
-;            durante o retraco vertical, eliminando o pisca-pisca.
+; Video    : modo 13h (320x200, 256 cores), pixels em A000h via ES:[DI]
+;            e instrucoes de string. INT 10h troca o modo e escreve texto.
+;            Na partida, back_buf recebe o quadro; REP MOVSW o copia para
+;            a tela apos esperar o retraco vertical, reduzindo a cintilacao.
 ; Teclas   : menu: CIMA/BAIXO e ENTER; jogo: ESQ./DIR., CIMA para saltar e
 ;            ESPACO para disparar os canhoes frontal e superior;
 ;            ESC volta ao menu (ou sai, na tela inicial)
@@ -20,8 +18,8 @@
 ;==============================================================================
 ; --- Video ---
 VIDEO_SEG       EQU 0A000h      ; segmento da memoria de video
-SCREEN_W        EQU 320         ; largura da tela em pixels
-SCREEN_H        EQU 200         ; altura da tela em pixels
+SCREEN_W        EQU 320
+SCREEN_H        EQU 200
 TEXT_COLS       EQU 40          ; colunas de texto no modo 13h (fonte 8x8)
 VIDEO_PAGE      EQU 0           ; pagina de video usada pela INT 10h
 MODE_GRAPH      EQU 13h         ; modo grafico 320x200x256
@@ -74,7 +72,7 @@ TITLE2_ROW      EQU 7           ; linha inicial de "PATROL"
 TITLE2_LINES    EQU 5
 
 ; --- Menu ---
-MENU_ITEMS      EQU 2           ; quantidade de opcoes
+MENU_ITEMS      EQU 2
 OPT_PLAY        EQU 0           ; indice da opcao JOGAR
 OPT_EXIT        EQU 1           ; indice da opcao SAIR
 MENU_BOX_W      EQU 12          ; largura da caixa (colunas)
@@ -90,9 +88,9 @@ SHIP_H          EQU 14
 SHIP_SIZE       EQU SHIP_W * SHIP_H     ; bytes de cada sprite de nave
 
 ; --- Registro da tabela de objetos (todos os campos sao words) ---
-OBJ_ATIVO       EQU 0           ; ATIVO ou INATIVO
+OBJ_ATIVO       EQU 0
 OBJ_X           EQU 2           ; x (com sinal, pode estar fora da tela)
-OBJ_Y           EQU 4           ; y
+OBJ_Y           EQU 4
 OBJ_LARG        EQU 6           ; largura em pixels
 OBJ_ALT         EQU 8           ; altura em pixels
 OBJ_VX          EQU 10          ; velocidade horizontal (pixels/quadro)
@@ -125,7 +123,7 @@ JEEP_X0         EQU 0           ; posicao inicial do jipe na animacao
 ; --- Texto ---
 CHAR_W          EQU 8           ; largura de um caractere em pixels
 CHAR_H          EQU 8           ; altura de um caractere em pixels
-DEC_BASE        EQU 10          ; base usada na conversao para decimal
+DEC_BASE        EQU 10
 NUM_MAX_DIGITS  EQU 5           ; maior numero de digitos impresso
 
 ; --- Layout da tela de jogo (linhas em pixels) ---
@@ -134,21 +132,17 @@ TRACK_Y         EQU 193         ; topo da pista amarela (GROUND_H de altura)
 WORD_BYTES      EQU 2           ; bytes de uma word (passo das tabelas DW)
 
 ; --- Buffer fora da tela (back_buf, segmento proprio) ---
-; O quadro da partida e montado no buffer e copiado inteiro para a tela,
-; evitando que o monitor mostre objetos apagados ou camadas pela metade.
-; O buffer tem o tamanho da tela (mesmos offsets de CALC_OFFSET); a barra
-; de status nao e copiada, pois o texto da INT 10h vai direto para a tela.
+; O buffer usa os offsets da tela e evita exibir etapas do redesenho.
+; A copia exclui a barra de status: o texto da INT 10h vai direto para a tela.
 BUF_BYTES       EQU SCREEN_W * SCREEN_H         ; bytes do buffer
 BUF_FIRST_Y     EQU STATUS_H                    ; primeira linha copiada
 BUF_FIRST_OFS   EQU BUF_FIRST_Y * SCREEN_W      ; offset dessa linha
 BUF_WORDS       EQU (SCREEN_H - BUF_FIRST_Y) * SCREEN_W / WORD_BYTES
 
 ; --- Montanhas (bitmaps em RLE por coluna; ver back_rle / front_rle) ---
-; A camada da frente se apoia no topo da pista e e desenhada por cima da
-; do fundo. O fundo fica no topo da regiao das montanhas (linha 100) para
-; aparecer mais. Limite: a base do fundo (MOUNT_BACK_Y + MOUNT_BACK_H - 1)
-; precisa ficar na linha 162 ou abaixo (ultima linha de ceu da frente),
-; senao surge uma faixa preta entre as duas camadas.
+; A frente fica sobre o fundo e se apoia na pista. O fundo comeca na linha 100.
+; Sua base (MOUNT_BACK_Y + MOUNT_BACK_H - 1) deve chegar a linha 162 ou abaixo,
+; cobrindo o ceu transparente da frente para nao deixar uma faixa preta.
 MOUNT_TOP_Y     EQU 100         ; linha mais alta permitida para montanhas
 MOUNT_BACK_W    EQU 256         ; colunas do bitmap do fundo (periodo do scroll)
 MOUNT_BACK_H    EQU 64          ; linhas do bitmap do fundo
@@ -160,11 +154,9 @@ SCROLL_START    EQU 0           ; coluna do bitmap mostrada em x = 0
 SCROLL_SPEED    EQU 1           ; pixels/quadro para a esquerda (menor que as larguras)
 
 ; --- Cenario pre-montado (terr_buf, segmento proprio) ---
-; Fundo, frente e pista sao desenhados uma unica vez em terr_buf, com
-; scroll TERR_SCROLL e nas mesmas linhas da tela. A cada quadro,
-; DRAW_TERRAIN apenas copia a janela deslocada com REP MOVSW, sem
-; decodificar o RLE de novo. As duas camadas andam com o mesmo scroll
-; (SCROLL_START/SCROLL_SPEED) e precisam ter a mesma largura.
+; terr_buf guarda fundo, frente e pista com scroll TERR_SCROLL e offsets da tela.
+; DRAW_TERRAIN copia a janela deslocada com REP MOVSW, sem refazer o RLE.
+; As duas camadas precisam ter a mesma largura e usar o mesmo scroll.
 TERR_TOP_Y      EQU MOUNT_TOP_Y                 ; primeira linha do cenario
 TERR_ROWS       EQU SCREEN_H - TERR_TOP_Y       ; montanhas + pista
 TERR_FIRST_OFS  EQU TERR_TOP_Y * SCREEN_W       ; offset dessa linha
@@ -177,9 +169,8 @@ ENDIF
 ; --- Naves no jogo ---
 SHIP_MAX_GROUP  EQU 3
 SHIP_TYPES      EQU 3
-SHIP_SPEED      EQU 2           ; pixels/quadro para a esquerda; diferente de
-                                ; SCROLL_SPEED para nao parecer presa ao cenario
-                                ; e menor que JEEP_SPEED (exigencia do enunciado)
+SHIP_SPEED      EQU 2           ; pixels/quadro para a esquerda (> SCROLL_SPEED e < JEEP_SPEED)
+                                ; movimento proprio em relacao ao cenario
 SHIP_GAP        EQU 30          ; pixels livres entre os retangulos
 SHIP_STEP_X     EQU SHIP_W + SHIP_GAP
 SHIP_MIN_X      EQU SCREEN_W / 2
@@ -224,7 +215,7 @@ FSHOT_SLOT      EQU OBST_FIRST + OBST_OBJS * OBJ_TAM ; tiro frontal do jipe
 USHOT_SLOT      EQU FSHOT_SLOT + OBJ_TAM        ; tiro superior do jipe
 SSHOT_FIRST     EQU USHOT_SLOT + OBJ_TAM        ; um tiro por vaga de nave
 SHOT_OBJS       EQU 2 + SHIP_MAX_GROUP
-SHIP_POINTS     EQU 100         ; nave destruida
+SHIP_POINTS     EQU 100
 ; Canhao frontal: 4x2 vermelho, anda para a direita ate FSHOT_RANGE pixels
 FSHOT_W         EQU 4
 FSHOT_H         EQU 2
@@ -285,7 +276,7 @@ CLOCK_Y         EQU STATUS_ROW * CHAR_H
 SCORE_START     EQU 0
 LIVES_START     EQU 3
 GAME_TIME       EQU 60          ; duracao da partida em segundos (<= 99)
-PARADO          EQU 0           ; velocidade nula
+PARADO          EQU 0
 JEEP_START_X    EQU 0           ; coluna em que o jipe nasce/renasce
 JEEP_GAME_Y     EQU TRACK_Y - JEEP_H                ; jipe no chao
 JEEP_SPEED      EQU 4           ; pixels/quadro com a seta pressionada (> SHIP_SPEED);
@@ -538,267 +529,266 @@ ANIM_OBJS       EQU ANIM_TAB_BYTES / OBJ_TAM    ; naves + jipe
 anim_tab    DB ANIM_TAB_BYTES DUP (?)           ; estado atual da animacao
 
 ; Montanha do fundo (montanha fundo.png): 256x64, RLE por coluna (de cima para baixo).
-; Cada coluna: pares (quantidade, cor) terminados por 0. 0FFh = transparente.
+; Cada coluna: pares (quantidade, cor), fim em 0; 0FFh = transparente. Marcas a cada 4 colunas.
 back_rle    DB 24,0FFh,40,03h,0                                         ; col 0
-            DB 22,0FFh,2,20h,5,03h,1,20h,34,03h,0                       ; col 1
-            DB 21,0FFh,3,20h,4,03h,1,20h,35,03h,0                       ; col 2
-            DB 21,0FFh,2,20h,4,03h,1,20h,36,03h,0                       ; col 3
+            DB 22,0FFh,2,20h,5,03h,1,20h,34,03h,0
+            DB 21,0FFh,3,20h,4,03h,1,20h,35,03h,0
+            DB 21,0FFh,2,20h,4,03h,1,20h,36,03h,0
             DB 19,0FFh,4,20h,2,03h,3,20h,36,03h,0                       ; col 4
-            DB 19,0FFh,8,20h,37,03h,0                                   ; col 5
-            DB 17,0FFh,7,20h,40,03h,0                                   ; col 6
-            DB 16,0FFh,10,20h,38,03h,0                                  ; col 7
+            DB 19,0FFh,8,20h,37,03h,0
+            DB 17,0FFh,7,20h,40,03h,0
+            DB 16,0FFh,10,20h,38,03h,0
             DB 17,0FFh,8,20h,39,03h,0                                   ; col 8
-            DB 18,0FFh,5,20h,41,03h,0                                   ; col 9
-            DB 15,0FFh,7,20h,42,03h,0                                   ; col 10
-            DB 14,0FFh,8,20h,42,03h,0                                   ; col 11
+            DB 18,0FFh,5,20h,41,03h,0
+            DB 15,0FFh,7,20h,42,03h,0
+            DB 14,0FFh,8,20h,42,03h,0
             DB 11,0FFh,7,20h,2,03h,1,20h,43,03h,0                       ; col 12
-            DB 11,0FFh,7,20h,3,03h,1,20h,42,03h,0                       ; col 13
-            DB 10,0FFh,9,20h,3,03h,1,20h,8,03h,1,20h,32,03h,0           ; col 14
-            DB 8,0FFh,10,20h,13,03h,1,20h,32,03h,0                      ; col 15
+            DB 11,0FFh,7,20h,3,03h,1,20h,42,03h,0
+            DB 10,0FFh,9,20h,3,03h,1,20h,8,03h,1,20h,32,03h,0
+            DB 8,0FFh,10,20h,13,03h,1,20h,32,03h,0
             DB 5,0FFh,13,20h,46,03h,0                                   ; col 16
-            DB 19,20h,45,03h,0                                          ; col 17
-            DB 1,0FFh,8,20h,3,03h,2,20h,1,03h,2,20h,2,03h,1,20h,44,03h,0 ; col 18
-            DB 3,0FFh,2,20h,15,03h,1,20h,43,03h,0                       ; col 19
+            DB 19,20h,45,03h,0
+            DB 1,0FFh,8,20h,3,03h,2,20h,1,03h,2,20h,2,03h,1,20h,44,03h,0
+            DB 3,0FFh,2,20h,15,03h,1,20h,43,03h,0
             DB 7,0FFh,57,03h,0                                          ; col 20
-            DB 6,0FFh,3,03h,2,20h,53,03h,0                              ; col 21
-            DB 4,0FFh,6,03h,2,20h,52,03h,0                              ; col 22
-            DB 3,0FFh,61,03h,0                                          ; col 23
+            DB 6,0FFh,3,03h,2,20h,53,03h,0
+            DB 4,0FFh,6,03h,2,20h,52,03h,0
+            DB 3,0FFh,61,03h,0
             DB 4,0FFh,3,03h,1,20h,4,03h,3,20h,14,03h,1,20h,34,03h,0     ; col 24
-            DB 5,0FFh,6,03h,7,20h,46,03h,0                              ; col 25
-            DB 7,0FFh,5,03h,9,20h,5,03h,1,20h,37,03h,0                  ; col 26
-            DB 10,0FFh,11,20h,4,03h,2,20h,37,03h,0                      ; col 27
+            DB 5,0FFh,6,03h,7,20h,46,03h,0
+            DB 7,0FFh,5,03h,9,20h,5,03h,1,20h,37,03h,0
+            DB 10,0FFh,11,20h,4,03h,2,20h,37,03h,0
             DB 16,0FFh,6,20h,1,03h,4,20h,37,03h,0                       ; col 28
-            DB 19,0FFh,2,03h,5,20h,2,03h,1,20h,35,03h,0                 ; col 29
-            DB 21,0FFh,4,20h,2,03h,1,20h,36,03h,0                       ; col 30
-            DB 23,0FFh,1,20h,3,03h,1,20h,36,03h,0                       ; col 31
+            DB 19,0FFh,2,03h,5,20h,2,03h,1,20h,35,03h,0
+            DB 21,0FFh,4,20h,2,03h,1,20h,36,03h,0
+            DB 23,0FFh,1,20h,3,03h,1,20h,36,03h,0
             DB 24,0FFh,40,03h,0                                         ; col 32
-            DB 24,0FFh,3,03h,1,20h,36,03h,0                             ; col 33
-            DB 23,0FFh,4,03h,3,20h,34,03h,0                             ; col 34
-            DB 23,0FFh,3,03h,3,20h,35,03h,0                             ; col 35
+            DB 24,0FFh,3,03h,1,20h,36,03h,0
+            DB 23,0FFh,4,03h,3,20h,34,03h,0
+            DB 23,0FFh,3,03h,3,20h,35,03h,0
             DB 23,0FFh,2,03h,3,20h,36,03h,0                             ; col 36
-            DB 22,0FFh,3,03h,5,20h,34,03h,0                             ; col 37
-            DB 20,0FFh,4,03h,7,20h,33,03h,0                             ; col 38
-            DB 19,0FFh,6,03h,4,20h,2,03h,1,20h,32,03h,0                 ; col 39
+            DB 22,0FFh,3,03h,5,20h,34,03h,0
+            DB 20,0FFh,4,03h,7,20h,33,03h,0
+            DB 19,0FFh,6,03h,4,20h,2,03h,1,20h,32,03h,0
             DB 20,0FFh,7,03h,1,20h,36,03h,0                             ; col 40
-            DB 21,0FFh,43,03h,0                                         ; col 41
-            DB 20,0FFh,44,03h,0                                         ; col 42
-            DB 19,0FFh,45,03h,0                                         ; col 43
+            DB 21,0FFh,43,03h,0
+            DB 20,0FFh,44,03h,0
+            DB 19,0FFh,45,03h,0
             DB 17,0FFh,4,03h,1,20h,10,03h,1,20h,31,03h,0                ; col 44
-            DB 14,0FFh,6,03h,1,20h,7,03h,1,20h,2,03h,1,20h,32,03h,0     ; col 45
-            DB 12,0FFh,11,03h,2,20h,3,03h,1,20h,1,03h,2,20h,32,03h,0    ; col 46
-            DB 10,0FFh,14,03h,2,20h,1,03h,3,20h,34,03h,0                ; col 47
+            DB 14,0FFh,6,03h,1,20h,7,03h,1,20h,2,03h,1,20h,32,03h,0
+            DB 12,0FFh,11,03h,2,20h,3,03h,1,20h,1,03h,2,20h,32,03h,0
+            DB 10,0FFh,14,03h,2,20h,1,03h,3,20h,34,03h,0
             DB 11,0FFh,4,03h,2,20h,3,03h,2,20h,1,03h,7,20h,34,03h,0     ; col 48
-            DB 13,0FFh,16,20h,35,03h,0                                  ; col 49
-            DB 12,0FFh,17,20h,35,03h,0                                  ; col 50
-            DB 11,0FFh,2,20h,1,0FFh,10,20h,1,03h,5,20h,34,03h,0         ; col 51
+            DB 13,0FFh,16,20h,35,03h,0
+            DB 12,0FFh,17,20h,35,03h,0
+            DB 11,0FFh,2,20h,1,0FFh,10,20h,1,03h,5,20h,34,03h,0
             DB 11,0FFh,11,20h,2,03h,8,20h,32,03h,0                      ; col 52
-            DB 13,0FFh,8,20h,2,03h,8,20h,33,03h,0                       ; col 53
-            DB 16,0FFh,13,20h,35,03h,0                                  ; col 54
-            DB 21,0FFh,7,20h,36,03h,0                                   ; col 55
+            DB 13,0FFh,8,20h,2,03h,8,20h,33,03h,0
+            DB 16,0FFh,13,20h,35,03h,0
+            DB 21,0FFh,7,20h,36,03h,0
             DB 24,0FFh,5,20h,35,03h,0                                   ; col 56
-            DB 24,0FFh,6,20h,34,03h,0                                   ; col 57
-            DB 26,0FFh,5,20h,33,03h,0                                   ; col 58
-            DB 28,0FFh,4,20h,32,03h,0                                   ; col 59
+            DB 24,0FFh,6,20h,34,03h,0
+            DB 26,0FFh,5,20h,33,03h,0
+            DB 28,0FFh,4,20h,32,03h,0
             DB 31,0FFh,3,20h,30,03h,0                                   ; col 60
-            DB 32,0FFh,1,03h,1,20h,30,03h,0                             ; col 61
-            DB 30,0FFh,4,03h,1,20h,29,03h,0                             ; col 62
-            DB 27,0FFh,8,03h,1,20h,28,03h,0                             ; col 63
+            DB 32,0FFh,1,03h,1,20h,30,03h,0
+            DB 30,0FFh,4,03h,1,20h,29,03h,0
+            DB 27,0FFh,8,03h,1,20h,28,03h,0
             DB 26,0FFh,38,03h,0                                         ; col 64
-            DB 27,0FFh,37,03h,0                                         ; col 65
-            DB 24,0FFh,40,03h,0                                         ; col 66
-            DB 22,0FFh,9,03h,1,20h,32,03h,0                             ; col 67
+            DB 27,0FFh,37,03h,0
+            DB 24,0FFh,40,03h,0
+            DB 22,0FFh,9,03h,1,20h,32,03h,0
             DB 20,0FFh,10,03h,1,20h,33,03h,0                            ; col 68
-            DB 19,0FFh,5,03h,2,20h,3,03h,1,20h,7,03h,1,20h,26,03h,0     ; col 69
-            DB 16,0FFh,7,03h,3,20h,1,03h,3,20h,7,03h,1,20h,26,03h,0     ; col 70
-            DB 16,0FFh,6,03h,7,20h,35,03h,0                             ; col 71
+            DB 19,0FFh,5,03h,2,20h,3,03h,1,20h,7,03h,1,20h,26,03h,0
+            DB 16,0FFh,7,03h,3,20h,1,03h,3,20h,7,03h,1,20h,26,03h,0
+            DB 16,0FFh,6,03h,7,20h,35,03h,0
             DB 17,0FFh,2,03h,2,20h,1,03h,6,20h,36,03h,0                 ; col 72
-            DB 19,0FFh,9,20h,1,03h,2,20h,6,03h,2,20h,25,03h,0           ; col 73
-            DB 23,0FFh,8,20h,4,03h,2,20h,27,03h,0                       ; col 74
-            DB 27,0FFh,2,20h,4,03h,1,20h,30,03h,0                       ; col 75
+            DB 19,0FFh,9,20h,1,03h,2,20h,6,03h,2,20h,25,03h,0
+            DB 23,0FFh,8,20h,4,03h,2,20h,27,03h,0
+            DB 27,0FFh,2,20h,4,03h,1,20h,30,03h,0
             DB 23,0FFh,6,20h,3,03h,1,20h,31,03h,0                       ; col 76
-            DB 23,0FFh,10,20h,31,03h,0                                  ; col 77
-            DB 25,0FFh,5,20h,34,03h,0                                   ; col 78
-            DB 28,0FFh,36,03h,0                                         ; col 79
+            DB 23,0FFh,10,20h,31,03h,0
+            DB 25,0FFh,5,20h,34,03h,0
+            DB 28,0FFh,36,03h,0
             DB 29,0FFh,5,20h,30,03h,0                                   ; col 80
-            DB 32,0FFh,4,20h,28,03h,0                                   ; col 81
-            DB 35,0FFh,4,20h,25,03h,0                                   ; col 82
-            DB 36,0FFh,4,20h,24,03h,0                                   ; col 83
+            DB 32,0FFh,4,20h,28,03h,0
+            DB 35,0FFh,4,20h,25,03h,0
+            DB 36,0FFh,4,20h,24,03h,0
             DB 34,0FFh,4,20h,3,03h,1,20h,22,03h,0                       ; col 84
-            DB 32,0FFh,2,20h,30,03h,0                                   ; col 85
-            DB 32,0FFh,32,03h,0                                         ; col 86
-            DB 29,0FFh,35,03h,0                                         ; col 87
+            DB 32,0FFh,2,20h,30,03h,0
+            DB 32,0FFh,32,03h,0
+            DB 29,0FFh,35,03h,0
             DB 27,0FFh,9,03h,1,20h,27,03h,0                             ; col 88
-            DB 27,0FFh,8,03h,2,20h,27,03h,0                             ; col 89
-            DB 25,0FFh,8,03h,3,20h,28,03h,0                             ; col 90
-            DB 21,0FFh,3,20h,7,03h,6,20h,27,03h,0                       ; col 91
+            DB 27,0FFh,8,03h,2,20h,27,03h,0
+            DB 25,0FFh,8,03h,3,20h,28,03h,0
+            DB 21,0FFh,3,20h,7,03h,6,20h,27,03h,0
             DB 20,0FFh,3,20h,6,03h,6,20h,29,03h,0                       ; col 92
-            DB 20,0FFh,2,20h,8,03h,3,20h,31,03h,0                       ; col 93
-            DB 21,0FFh,3,20h,6,03h,5,20h,29,03h,0                       ; col 94
-            DB 20,0FFh,5,20h,6,03h,6,20h,27,03h,0                       ; col 95
+            DB 20,0FFh,2,20h,8,03h,3,20h,31,03h,0
+            DB 21,0FFh,3,20h,6,03h,5,20h,29,03h,0
+            DB 20,0FFh,5,20h,6,03h,6,20h,27,03h,0
             DB 17,0FFh,6,20h,2,03h,1,20h,5,03h,2,20h,4,03h,1,20h,26,03h,0 ; col 96
-            DB 14,0FFh,4,03h,1,20h,1,03h,2,20h,9,03h,3,20h,4,03h,1,20h,25,03h,0 ; col 97
-            DB 10,0FFh,4,03h,2,20h,12,03h,2,20h,34,03h,0                ; col 98
-            DB 10,0FFh,54,03h,0                                         ; col 99
+            DB 14,0FFh,4,03h,1,20h,1,03h,2,20h,9,03h,3,20h,4,03h,1,20h,25,03h,0
+            DB 10,0FFh,4,03h,2,20h,12,03h,2,20h,34,03h,0
+            DB 10,0FFh,54,03h,0
             DB 12,0FFh,52,03h,0                                         ; col 100
-            DB 14,0FFh,3,03h,2,20h,11,03h,1,20h,33,03h,0                ; col 101
-            DB 13,0FFh,9,20h,8,03h,1,20h,33,03h,0                       ; col 102
-            DB 15,0FFh,5,20h,10,03h,1,20h,33,03h,0                      ; col 103
+            DB 14,0FFh,3,03h,2,20h,11,03h,1,20h,33,03h,0
+            DB 13,0FFh,9,20h,8,03h,1,20h,33,03h,0
+            DB 15,0FFh,5,20h,10,03h,1,20h,33,03h,0
             DB 16,0FFh,5,20h,43,03h,0                                   ; col 104
-            DB 19,0FFh,3,20h,11,03h,1,20h,30,03h,0                      ; col 105
-            DB 21,0FFh,4,20h,7,03h,1,20h,31,03h,0                       ; col 106
-            DB 20,0FFh,4,20h,5,03h,4,20h,31,03h,0                       ; col 107
+            DB 19,0FFh,3,20h,11,03h,1,20h,30,03h,0
+            DB 21,0FFh,4,20h,7,03h,1,20h,31,03h,0
+            DB 20,0FFh,4,20h,5,03h,4,20h,31,03h,0
             DB 19,0FFh,6,20h,3,03h,3,20h,33,03h,0                       ; col 108
-            DB 23,0FFh,1,20h,1,03h,2,20h,1,03h,1,20h,35,03h,0           ; col 109
-            DB 25,0FFh,3,20h,1,03h,2,20h,33,03h,0                       ; col 110
-            DB 25,0FFh,4,20h,35,03h,0                                   ; col 111
+            DB 23,0FFh,1,20h,1,03h,2,20h,1,03h,1,20h,35,03h,0
+            DB 25,0FFh,3,20h,1,03h,2,20h,33,03h,0
+            DB 25,0FFh,4,20h,35,03h,0
             DB 27,0FFh,37,03h,0                                         ; col 112
-            DB 34,0FFh,30,03h,0                                         ; col 113
-            DB 32,0FFh,32,03h,0                                         ; col 114
-            DB 29,0FFh,35,03h,0                                         ; col 115
+            DB 34,0FFh,30,03h,0
+            DB 32,0FFh,32,03h,0
+            DB 29,0FFh,35,03h,0
             DB 26,0FFh,38,03h,0                                         ; col 116
-            DB 26,0FFh,38,03h,0                                         ; col 117
-            DB 25,0FFh,39,03h,0                                         ; col 118
-            DB 25,0FFh,39,03h,0                                         ; col 119
+            DB 26,0FFh,38,03h,0
+            DB 25,0FFh,39,03h,0
+            DB 25,0FFh,39,03h,0
             DB 22,0FFh,7,20h,35,03h,0                                   ; col 120
-            DB 14,0FFh,12,20h,3,03h,1,20h,34,03h,0                      ; col 121
-            DB 11,0FFh,12,20h,9,03h,1,20h,31,03h,0                      ; col 122
-            DB 2,0FFh,2,03h,10,20h,2,03h,2,20h,2,03h,3,20h,9,03h,1,20h,31,03h,0 ; col 123
+            DB 14,0FFh,12,20h,3,03h,1,20h,34,03h,0
+            DB 11,0FFh,12,20h,9,03h,1,20h,31,03h,0
+            DB 2,0FFh,2,03h,10,20h,2,03h,2,20h,2,03h,3,20h,9,03h,1,20h,31,03h,0
             DB 6,03h,2,20h,24,03h,2,20h,30,03h,0                        ; col 124
-            DB 34,03h,1,20h,29,03h,0                                    ; col 125
-            DB 2,0FFh,33,03h,1,20h,28,03h,0                             ; col 126
-            DB 4,0FFh,2,03h,1,20h,3,03h,2,20h,4,03h,3,20h,4,03h,3,20h,38,03h,0 ; col 127
+            DB 34,03h,1,20h,29,03h,0
+            DB 2,0FFh,33,03h,1,20h,28,03h,0
+            DB 4,0FFh,2,03h,1,20h,3,03h,2,20h,4,03h,3,20h,4,03h,3,20h,38,03h,0
             DB 4,0FFh,10,20h,4,03h,4,20h,42,03h,0                       ; col 128
-            DB 6,0FFh,5,20h,1,03h,4,20h,48,03h,0                        ; col 129
-            DB 8,0FFh,1,03h,1,20h,54,03h,0                              ; col 130
-            DB 7,0FFh,12,03h,5,20h,6,03h,1,20h,33,03h,0                 ; col 131
+            DB 6,0FFh,5,20h,1,03h,4,20h,48,03h,0
+            DB 8,0FFh,1,03h,1,20h,54,03h,0
+            DB 7,0FFh,12,03h,5,20h,6,03h,1,20h,33,03h,0
             DB 5,0FFh,12,03h,4,20h,8,03h,4,20h,31,03h,0                 ; col 132
-            DB 10,0FFh,18,03h,8,20h,28,03h,0                            ; col 133
-            DB 22,0FFh,5,03h,6,20h,4,03h,1,20h,26,03h,0                 ; col 134
-            DB 19,0FFh,8,03h,4,20h,7,03h,1,20h,25,03h,0                 ; col 135
+            DB 10,0FFh,18,03h,8,20h,28,03h,0
+            DB 22,0FFh,5,03h,6,20h,4,03h,1,20h,26,03h,0
+            DB 19,0FFh,8,03h,4,20h,7,03h,1,20h,25,03h,0
             DB 21,0FFh,7,03h,4,20h,32,03h,0                             ; col 136
-            DB 21,0FFh,7,03h,3,20h,33,03h,0                             ; col 137
-            DB 23,0FFh,7,03h,2,20h,32,03h,0                             ; col 138
-            DB 25,0FFh,5,03h,1,20h,33,03h,0                             ; col 139
+            DB 21,0FFh,7,03h,3,20h,33,03h,0
+            DB 23,0FFh,7,03h,2,20h,32,03h,0
+            DB 25,0FFh,5,03h,1,20h,33,03h,0
             DB 25,0FFh,39,03h,0                                         ; col 140
-            DB 30,0FFh,34,03h,0                                         ; col 141
-            DB 30,0FFh,34,03h,0                                         ; col 142
-            DB 33,0FFh,31,03h,0                                         ; col 143
+            DB 30,0FFh,34,03h,0
+            DB 30,0FFh,34,03h,0
+            DB 33,0FFh,31,03h,0
             DB 33,0FFh,31,03h,0                                         ; col 144
-            DB 35,0FFh,2,20h,27,03h,0                                   ; col 145
-            DB 35,0FFh,3,20h,26,03h,0                                   ; col 146
-            DB 34,0FFh,2,20h,28,03h,0                                   ; col 147
+            DB 35,0FFh,2,20h,27,03h,0
+            DB 35,0FFh,3,20h,26,03h,0
+            DB 34,0FFh,2,20h,28,03h,0
             DB 32,0FFh,2,20h,30,03h,0                                   ; col 148
-            DB 32,0FFh,2,20h,30,03h,0                                   ; col 149
-            DB 29,0FFh,4,20h,1,03h,1,20h,29,03h,0                       ; col 150
-            DB 27,0FFh,2,03h,1,20h,5,03h,1,20h,28,03h,0                 ; col 151
+            DB 32,0FFh,2,20h,30,03h,0
+            DB 29,0FFh,4,20h,1,03h,1,20h,29,03h,0
+            DB 27,0FFh,2,03h,1,20h,5,03h,1,20h,28,03h,0
             DB 27,0FFh,37,03h,0                                         ; col 152
-            DB 24,0FFh,40,03h,0                                         ; col 153
-            DB 24,0FFh,12,03h,1,20h,27,03h,0                            ; col 154
-            DB 25,0FFh,10,03h,1,20h,3,03h,1,20h,24,03h,0                ; col 155
+            DB 24,0FFh,40,03h,0
+            DB 24,0FFh,12,03h,1,20h,27,03h,0
+            DB 25,0FFh,10,03h,1,20h,3,03h,1,20h,24,03h,0
             DB 26,0FFh,8,03h,1,20h,3,03h,1,20h,3,03h,1,20h,21,03h,0     ; col 156
-            DB 25,0FFh,3,03h,1,20h,5,03h,1,20h,6,03h,1,20h,22,03h,0     ; col 157
-            DB 25,0FFh,1,03h,2,20h,4,03h,4,20h,4,03h,2,20h,22,03h,0     ; col 158
-            DB 31,0FFh,6,20h,1,03h,3,20h,23,03h,0                       ; col 159
+            DB 25,0FFh,3,03h,1,20h,5,03h,1,20h,6,03h,1,20h,22,03h,0
+            DB 25,0FFh,1,03h,2,20h,4,03h,4,20h,4,03h,2,20h,22,03h,0
+            DB 31,0FFh,6,20h,1,03h,3,20h,23,03h,0
             DB 35,0FFh,8,20h,21,03h,0                                   ; col 160
-            DB 35,0FFh,6,20h,4,03h,1,20h,18,03h,0                       ; col 161
-            DB 35,0FFh,7,20h,2,03h,1,20h,19,03h,0                       ; col 162
-            DB 37,0FFh,8,20h,19,03h,0                                   ; col 163
+            DB 35,0FFh,6,20h,4,03h,1,20h,18,03h,0
+            DB 35,0FFh,7,20h,2,03h,1,20h,19,03h,0
+            DB 37,0FFh,8,20h,19,03h,0
             DB 38,0FFh,1,03h,4,20h,21,03h,0                             ; col 164
-            DB 37,0FFh,1,03h,3,20h,23,03h,0                             ; col 165
-            DB 34,0FFh,8,20h,22,03h,0                                   ; col 166
-            DB 33,0FFh,8,20h,23,03h,0                                   ; col 167
+            DB 37,0FFh,1,03h,3,20h,23,03h,0
+            DB 34,0FFh,8,20h,22,03h,0
+            DB 33,0FFh,8,20h,23,03h,0
             DB 31,0FFh,16,03h,8,20h,9,03h,0                             ; col 168
-            DB 28,0FFh,16,03h,9,20h,11,03h,0                            ; col 169
-            DB 24,0FFh,16,03h,14,20h,10,03h,0                           ; col 170
-            DB 24,0FFh,16,03h,14,20h,4,03h,1,20h,5,03h,0                ; col 171
+            DB 28,0FFh,16,03h,9,20h,11,03h,0
+            DB 24,0FFh,16,03h,14,20h,10,03h,0
+            DB 24,0FFh,16,03h,14,20h,4,03h,1,20h,5,03h,0
             DB 19,0FFh,16,03h,7,20h,1,03h,10,20h,4,03h,3,20h,4,03h,0    ; col 172
-            DB 13,0FFh,16,03h,2,20h,6,03h,1,20h,2,03h,1,20h,5,03h,3,20h,1,03h,3,20h,3,03h,5,20h,3,03h,0 ; col 173
-            DB 13,0FFh,33,03h,2,20h,2,03h,2,20h,5,03h,2,20h,5,03h,0     ; col 174
-            DB 13,0FFh,18,03h,4,20h,12,03h,1,20h,3,03h,1,20h,6,03h,1,20h,5,03h,0 ; col 175
+            DB 13,0FFh,16,03h,2,20h,6,03h,1,20h,2,03h,1,20h,5,03h,3,20h,1,03h,3,20h,3,03h,5,20h,3,03h,0
+            DB 13,0FFh,33,03h,2,20h,2,03h,2,20h,5,03h,2,20h,5,03h,0
+            DB 13,0FFh,18,03h,4,20h,12,03h,1,20h,3,03h,1,20h,6,03h,1,20h,5,03h,0
             DB 17,0FFh,2,03h,2,20h,10,03h,1,20h,2,03h,1,20h,29,03h,0    ; col 176
-            DB 16,0FFh,6,03h,2,20h,40,03h,0                             ; col 177
-            DB 16,0FFh,11,03h,1,20h,36,03h,0                            ; col 178
-            DB 19,0FFh,45,03h,0                                         ; col 179
+            DB 16,0FFh,6,03h,2,20h,40,03h,0
+            DB 16,0FFh,11,03h,1,20h,36,03h,0
+            DB 19,0FFh,45,03h,0
             DB 18,0FFh,1,03h,2,20h,10,03h,1,20h,32,03h,0                ; col 180
-            DB 18,0FFh,11,03h,2,20h,8,03h,1,20h,24,03h,0                ; col 181
-            DB 28,0FFh,2,20h,8,03h,1,20h,25,03h,0                       ; col 182
-            DB 32,0FFh,4,03h,3,20h,25,03h,0                             ; col 183
+            DB 18,0FFh,11,03h,2,20h,8,03h,1,20h,24,03h,0
+            DB 28,0FFh,2,20h,8,03h,1,20h,25,03h,0
+            DB 32,0FFh,4,03h,3,20h,25,03h,0
             DB 33,0FFh,6,20h,25,03h,0                                   ; col 184
-            DB 33,0FFh,3,20h,28,03h,0                                   ; col 185
-            DB 37,0FFh,27,03h,0                                         ; col 186
-            DB 37,0FFh,27,03h,0                                         ; col 187
+            DB 33,0FFh,3,20h,28,03h,0
+            DB 37,0FFh,27,03h,0
+            DB 37,0FFh,27,03h,0
             DB 38,0FFh,26,03h,0                                         ; col 188
-            DB 38,0FFh,5,03h,1,20h,20,03h,0                             ; col 189
-            DB 39,0FFh,3,03h,1,20h,21,03h,0                             ; col 190
-            DB 39,0FFh,2,03h,1,20h,22,03h,0                             ; col 191
+            DB 38,0FFh,5,03h,1,20h,20,03h,0
+            DB 39,0FFh,3,03h,1,20h,21,03h,0
+            DB 39,0FFh,2,03h,1,20h,22,03h,0
             DB 37,0FFh,2,20h,25,03h,0                                   ; col 192
-            DB 34,0FFh,6,20h,24,03h,0                                   ; col 193
-            DB 34,0FFh,4,20h,26,03h,0                                   ; col 194
-            DB 31,0FFh,5,20h,28,03h,0                                   ; col 195
+            DB 34,0FFh,6,20h,24,03h,0
+            DB 34,0FFh,4,20h,26,03h,0
+            DB 31,0FFh,5,20h,28,03h,0
             DB 31,0FFh,3,20h,2,03h,3,20h,25,03h,0                       ; col 196
-            DB 31,0FFh,2,20h,4,03h,1,20h,1,03h,1,20h,24,03h,0           ; col 197
-            DB 31,0FFh,33,03h,0                                         ; col 198
-            DB 26,0FFh,38,03h,0                                         ; col 199
+            DB 31,0FFh,2,20h,4,03h,1,20h,1,03h,1,20h,24,03h,0
+            DB 31,0FFh,33,03h,0
+            DB 26,0FFh,38,03h,0
             DB 26,0FFh,9,03h,2,20h,27,03h,0                             ; col 200
-            DB 26,0FFh,6,03h,1,20h,4,03h,1,20h,26,03h,0                 ; col 201
-            DB 28,0FFh,3,03h,1,20h,32,03h,0                             ; col 202
-            DB 28,0FFh,3,20h,33,03h,0                                   ; col 203
+            DB 26,0FFh,6,03h,1,20h,4,03h,1,20h,26,03h,0
+            DB 28,0FFh,3,03h,1,20h,32,03h,0
+            DB 28,0FFh,3,20h,33,03h,0
             DB 29,0FFh,5,20h,5,03h,2,20h,23,03h,0                       ; col 204
-            DB 29,0FFh,4,20h,4,03h,2,20h,25,03h,0                       ; col 205
-            DB 31,0FFh,6,20h,27,03h,0                                   ; col 206
-            DB 31,0FFh,5,20h,28,03h,0                                   ; col 207
+            DB 29,0FFh,4,20h,4,03h,2,20h,25,03h,0
+            DB 31,0FFh,6,20h,27,03h,0
+            DB 31,0FFh,5,20h,28,03h,0
             DB 33,0FFh,6,20h,25,03h,0                                   ; col 208
-            DB 38,0FFh,2,20h,24,03h,0                                   ; col 209
-            DB 39,0FFh,25,03h,0                                         ; col 210
-            DB 39,0FFh,25,03h,0                                         ; col 211
+            DB 38,0FFh,2,20h,24,03h,0
+            DB 39,0FFh,25,03h,0
+            DB 39,0FFh,25,03h,0
             DB 39,0FFh,2,03h,2,20h,21,03h,0                             ; col 212
-            DB 39,0FFh,1,20h,24,03h,0                                   ; col 213
-            DB 38,0FFh,2,20h,24,03h,0                                   ; col 214
-            DB 36,0FFh,3,20h,25,03h,0                                   ; col 215
+            DB 39,0FFh,1,20h,24,03h,0
+            DB 38,0FFh,2,20h,24,03h,0
+            DB 36,0FFh,3,20h,25,03h,0
             DB 36,0FFh,4,03h,1,20h,23,03h,0                             ; col 216
-            DB 36,0FFh,28,03h,0                                         ; col 217
-            DB 37,0FFh,27,03h,0                                         ; col 218
-            DB 37,0FFh,27,03h,0                                         ; col 219
+            DB 36,0FFh,28,03h,0
+            DB 37,0FFh,27,03h,0
+            DB 37,0FFh,27,03h,0
             DB 35,0FFh,1,03h,1,20h,27,03h,0                             ; col 220
-            DB 34,0FFh,1,03h,2,20h,27,03h,0                             ; col 221
-            DB 33,0FFh,1,03h,2,20h,28,03h,0                             ; col 222
-            DB 32,0FFh,1,03h,4,20h,27,03h,0                             ; col 223
+            DB 34,0FFh,1,03h,2,20h,27,03h,0
+            DB 33,0FFh,1,03h,2,20h,28,03h,0
+            DB 32,0FFh,1,03h,4,20h,27,03h,0
             DB 32,0FFh,5,03h,2,20h,25,03h,0                             ; col 224
-            DB 31,0FFh,1,00h,8,20h,24,03h,0                             ; col 225
-            DB 31,0FFh,1,00h,3,20h,5,03h,1,20h,23,03h,0                 ; col 226
-            DB 26,0FFh,7,03h,1,20h,7,03h,1,20h,22,03h,0                 ; col 227
+            DB 31,0FFh,1,00h,8,20h,24,03h,0
+            DB 31,0FFh,1,00h,3,20h,5,03h,1,20h,23,03h,0
+            DB 26,0FFh,7,03h,1,20h,7,03h,1,20h,22,03h,0
             DB 25,0FFh,9,03h,3,20h,27,03h,0                             ; col 228
-            DB 25,0FFh,5,03h,1,20h,6,03h,1,20h,26,03h,0                 ; col 229
-            DB 21,0FFh,5,03h,6,20h,6,03h,1,20h,25,03h,0                 ; col 230
-            DB 22,0FFh,5,03h,2,20h,35,03h,0                             ; col 231
+            DB 25,0FFh,5,03h,1,20h,6,03h,1,20h,26,03h,0
+            DB 21,0FFh,5,03h,6,20h,6,03h,1,20h,25,03h,0
+            DB 22,0FFh,5,03h,2,20h,35,03h,0
             DB 11,0FFh,3,03h,11,20h,39,03h,0                            ; col 232
-            DB 11,0FFh,8,03h,2,20h,43,03h,0                             ; col 233
-            DB 13,0FFh,51,03h,0                                         ; col 234
-            DB 13,0FFh,51,03h,0                                         ; col 235
+            DB 11,0FFh,8,03h,2,20h,43,03h,0
+            DB 13,0FFh,51,03h,0
+            DB 13,0FFh,51,03h,0
             DB 12,0FFh,10,03h,3,20h,39,03h,0                            ; col 236
-            DB 10,0FFh,4,20h,11,03h,2,20h,6,03h,1,20h,30,03h,0          ; col 237
-            DB 8,0FFh,8,20h,2,03h,1,20h,13,03h,2,20h,30,03h,0           ; col 238
-            DB 4,0FFh,4,03h,1,20h,1,03h,1,20h,1,03h,8,20h,44,03h,0      ; col 239
+            DB 10,0FFh,4,20h,11,03h,2,20h,6,03h,1,20h,30,03h,0
+            DB 8,0FFh,8,20h,2,03h,1,20h,13,03h,2,20h,30,03h,0
+            DB 4,0FFh,4,03h,1,20h,1,03h,1,20h,1,03h,8,20h,44,03h,0
             DB 2,0FFh,2,03h,2,20h,8,03h,2,20h,14,03h,1,20h,33,03h,0     ; col 240
-            DB 31,03h,1,20h,32,03h,0                                    ; col 241
-            DB 27,03h,1,20h,4,03h,1,20h,31,03h,0                        ; col 242
-            DB 3,20h,2,03h,1,20h,16,03h,2,20h,2,03h,1,20h,5,03h,2,20h,30,03h,0 ; col 243
+            DB 31,03h,1,20h,32,03h,0
+            DB 27,03h,1,20h,4,03h,1,20h,31,03h,0
+            DB 3,20h,2,03h,1,20h,16,03h,2,20h,2,03h,1,20h,5,03h,2,20h,30,03h,0
             DB 2,0FFh,5,20h,13,03h,7,20h,5,03h,3,20h,29,03h,0           ; col 244
-            DB 1,0FFh,5,20h,4,03h,2,20h,3,03h,2,20h,2,03h,7,20h,6,03h,4,20h,28,03h,0 ; col 245
-            DB 1,0FFh,4,20h,4,03h,4,20h,1,03h,11,20h,8,03h,2,20h,29,03h,0 ; col 246
-            DB 2,0FFh,2,20h,4,03h,17,20h,2,03h,1,20h,6,03h,2,20h,28,03h,0 ; col 247
+            DB 1,0FFh,5,20h,4,03h,2,20h,3,03h,2,20h,2,03h,7,20h,6,03h,4,20h,28,03h,0
+            DB 1,0FFh,4,20h,4,03h,4,20h,1,03h,11,20h,8,03h,2,20h,29,03h,0
+            DB 2,0FFh,2,20h,4,03h,17,20h,2,03h,1,20h,6,03h,2,20h,28,03h,0
             DB 11,0FFh,16,20h,37,03h,0                                  ; col 248
-            DB 11,0FFh,15,20h,38,03h,0                                  ; col 249
-            DB 14,0FFh,11,20h,39,03h,0                                  ; col 250
-            DB 21,0FFh,3,20h,40,03h,0                                   ; col 251
+            DB 11,0FFh,15,20h,38,03h,0
+            DB 14,0FFh,11,20h,39,03h,0
+            DB 21,0FFh,3,20h,40,03h,0
             DB 22,0FFh,3,20h,2,03h,1,20h,36,03h,0                       ; col 252
-            DB 23,0FFh,2,20h,1,03h,1,20h,37,03h,0                       ; col 253
-            DB 23,0FFh,3,20h,38,03h,0                                   ; col 254
+            DB 23,0FFh,2,20h,1,03h,1,20h,37,03h,0
+            DB 23,0FFh,3,20h,38,03h,0
             DB 24,0FFh,40,03h,0                                         ; col 255
 
-; Tabela de colunas: a entrada j aponta para a coluna (j mod 256).
-; Tem 256 + 320 entradas: desenhar uma tela inteira a partir de
-; qualquer scroll (0 .. 255) nunca precisa testar a emenda.
+; A entrada j aponta para a coluna (j mod 256). As 256 + 320 entradas
+; permitem desenhar a tela com qualquer scroll (0..255) sem testar a emenda.
 back_cols   DW back_rle + 0, back_rle + 5, back_rle + 16, back_rle + 27, back_rle + 38, back_rle + 49
             DW back_rle + 56, back_rle + 63, back_rle + 70, back_rle + 77, back_rle + 84, back_rle + 91
             DW back_rle + 98, back_rle + 109, back_rle + 120, back_rle + 135, back_rle + 146, back_rle + 153
@@ -897,267 +887,266 @@ back_cols   DW back_rle + 0, back_rle + 5, back_rle + 16, back_rle + 27, back_rl
             DW back_rle + 564, back_rle + 571, back_rle + 578, back_rle + 585, back_rle + 594, back_rle + 603
 
 ; Montanha da frente (montanha frente.png): 256x64, RLE por coluna (de cima para baixo).
-; Cada coluna: pares (quantidade, cor) terminados por 0. 0FFh = transparente.
+; Cada coluna: pares (quantidade, cor), fim em 0; 0FFh = transparente. Marcas a cada 4 colunas.
 front_rle   DB 24,0FFh,40,31h,0                                         ; col 0
-            DB 24,0FFh,40,31h,0                                         ; col 1
-            DB 24,0FFh,40,31h,0                                         ; col 2
-            DB 24,0FFh,40,31h,0                                         ; col 3
+            DB 24,0FFh,40,31h,0
+            DB 24,0FFh,40,31h,0
+            DB 24,0FFh,40,31h,0
             DB 23,0FFh,41,31h,0                                         ; col 4
-            DB 23,0FFh,41,31h,0                                         ; col 5
-            DB 23,0FFh,41,31h,0                                         ; col 6
-            DB 23,0FFh,3,31h,1,02h,37,31h,0                             ; col 7
+            DB 23,0FFh,41,31h,0
+            DB 23,0FFh,41,31h,0
+            DB 23,0FFh,3,31h,1,02h,37,31h,0
             DB 22,0FFh,4,31h,1,02h,37,31h,0                             ; col 8
-            DB 22,0FFh,4,31h,1,02h,37,31h,0                             ; col 9
-            DB 22,0FFh,42,31h,0                                         ; col 10
-            DB 22,0FFh,42,31h,0                                         ; col 11
+            DB 22,0FFh,4,31h,1,02h,37,31h,0
+            DB 22,0FFh,42,31h,0
+            DB 22,0FFh,42,31h,0
             DB 22,0FFh,42,31h,0                                         ; col 12
-            DB 22,0FFh,42,31h,0                                         ; col 13
-            DB 22,0FFh,2,31h,1,02h,39,31h,0                             ; col 14
-            DB 22,0FFh,2,31h,1,02h,39,31h,0                             ; col 15
+            DB 22,0FFh,42,31h,0
+            DB 22,0FFh,2,31h,1,02h,39,31h,0
+            DB 22,0FFh,2,31h,1,02h,39,31h,0
             DB 21,0FFh,3,31h,1,02h,39,31h,0                             ; col 16
-            DB 21,0FFh,3,31h,1,02h,39,31h,0                             ; col 17
-            DB 21,0FFh,2,31h,2,02h,39,31h,0                             ; col 18
-            DB 21,0FFh,2,31h,1,02h,40,31h,0                             ; col 19
+            DB 21,0FFh,3,31h,1,02h,39,31h,0
+            DB 21,0FFh,2,31h,2,02h,39,31h,0
+            DB 21,0FFh,2,31h,1,02h,40,31h,0
             DB 20,0FFh,3,31h,1,02h,40,31h,0                             ; col 20
-            DB 20,0FFh,2,31h,2,02h,40,31h,0                             ; col 21
-            DB 19,0FFh,3,31h,2,02h,40,31h,0                             ; col 22
-            DB 19,0FFh,3,31h,1,02h,41,31h,0                             ; col 23
+            DB 20,0FFh,2,31h,2,02h,40,31h,0
+            DB 19,0FFh,3,31h,2,02h,40,31h,0
+            DB 19,0FFh,3,31h,1,02h,41,31h,0
             DB 19,0FFh,2,31h,1,02h,42,31h,0                             ; col 24
-            DB 19,0FFh,2,31h,1,02h,42,31h,0                             ; col 25
-            DB 18,0FFh,3,31h,1,02h,42,31h,0                             ; col 26
-            DB 18,0FFh,46,31h,0                                         ; col 27
+            DB 19,0FFh,2,31h,1,02h,42,31h,0
+            DB 18,0FFh,3,31h,1,02h,42,31h,0
+            DB 18,0FFh,46,31h,0
             DB 18,0FFh,46,31h,0                                         ; col 28
-            DB 17,0FFh,3,31h,1,02h,43,31h,0                             ; col 29
-            DB 17,0FFh,3,31h,1,02h,43,31h,0                             ; col 30
-            DB 17,0FFh,3,31h,1,02h,43,31h,0                             ; col 31
+            DB 17,0FFh,3,31h,1,02h,43,31h,0
+            DB 17,0FFh,3,31h,1,02h,43,31h,0
+            DB 17,0FFh,3,31h,1,02h,43,31h,0
             DB 16,0FFh,48,31h,0                                         ; col 32
-            DB 16,0FFh,48,31h,0                                         ; col 33
-            DB 16,0FFh,48,31h,0                                         ; col 34
-            DB 15,0FFh,49,31h,0                                         ; col 35
+            DB 16,0FFh,48,31h,0
+            DB 16,0FFh,48,31h,0
+            DB 15,0FFh,49,31h,0
             DB 15,0FFh,49,31h,0                                         ; col 36
-            DB 14,0FFh,50,31h,0                                         ; col 37
-            DB 14,0FFh,50,31h,0                                         ; col 38
-            DB 14,0FFh,50,31h,0                                         ; col 39
+            DB 14,0FFh,50,31h,0
+            DB 14,0FFh,50,31h,0
+            DB 14,0FFh,50,31h,0
             DB 13,0FFh,51,31h,0                                         ; col 40
-            DB 13,0FFh,12,31h,1,02h,38,31h,0                            ; col 41
-            DB 12,0FFh,13,31h,1,02h,38,31h,0                            ; col 42
-            DB 12,0FFh,13,31h,1,02h,38,31h,0                            ; col 43
+            DB 13,0FFh,12,31h,1,02h,38,31h,0
+            DB 12,0FFh,13,31h,1,02h,38,31h,0
+            DB 12,0FFh,13,31h,1,02h,38,31h,0
             DB 11,0FFh,14,31h,1,02h,38,31h,0                            ; col 44
-            DB 11,0FFh,13,31h,1,02h,39,31h,0                            ; col 45
-            DB 11,0FFh,13,31h,1,02h,39,31h,0                            ; col 46
-            DB 10,0FFh,54,31h,0                                         ; col 47
+            DB 11,0FFh,13,31h,1,02h,39,31h,0
+            DB 11,0FFh,13,31h,1,02h,39,31h,0
+            DB 10,0FFh,54,31h,0
             DB 9,0FFh,55,31h,0                                          ; col 48
-            DB 9,0FFh,55,31h,0                                          ; col 49
-            DB 8,0FFh,56,31h,0                                          ; col 50
-            DB 8,0FFh,56,31h,0                                          ; col 51
+            DB 9,0FFh,55,31h,0
+            DB 8,0FFh,56,31h,0
+            DB 8,0FFh,56,31h,0
             DB 7,0FFh,57,31h,0                                          ; col 52
-            DB 7,0FFh,57,31h,0                                          ; col 53
-            DB 6,0FFh,8,31h,1,02h,49,31h,0                              ; col 54
-            DB 6,0FFh,8,31h,1,02h,49,31h,0                              ; col 55
+            DB 7,0FFh,57,31h,0
+            DB 6,0FFh,8,31h,1,02h,49,31h,0
+            DB 6,0FFh,8,31h,1,02h,49,31h,0
             DB 5,0FFh,7,31h,1,02h,51,31h,0                              ; col 56
-            DB 4,0FFh,8,31h,1,02h,51,31h,0                              ; col 57
-            DB 4,0FFh,7,31h,1,02h,52,31h,0                              ; col 58
-            DB 3,0FFh,8,31h,1,02h,52,31h,0                              ; col 59
+            DB 4,0FFh,8,31h,1,02h,51,31h,0
+            DB 4,0FFh,7,31h,1,02h,52,31h,0
+            DB 3,0FFh,8,31h,1,02h,52,31h,0
             DB 2,0FFh,1,02h,6,31h,1,02h,13,31h,1,02h,40,31h,0           ; col 60
-            DB 2,0FFh,1,02h,6,31h,1,02h,13,31h,1,02h,40,31h,0           ; col 61
-            DB 3,0FFh,1,02h,4,31h,1,02h,13,31h,1,02h,41,31h,0           ; col 62
-            DB 4,0FFh,4,31h,1,02h,13,31h,1,02h,41,31h,0                 ; col 63
+            DB 2,0FFh,1,02h,6,31h,1,02h,13,31h,1,02h,40,31h,0
+            DB 3,0FFh,1,02h,4,31h,1,02h,13,31h,1,02h,41,31h,0
+            DB 4,0FFh,4,31h,1,02h,13,31h,1,02h,41,31h,0
             DB 4,0FFh,1,02h,2,31h,1,02h,13,31h,2,02h,41,31h,0           ; col 64
-            DB 4,0FFh,1,02h,2,31h,1,02h,13,31h,2,02h,41,31h,0           ; col 65
-            DB 5,0FFh,3,02h,12,31h,2,02h,42,31h,0                       ; col 66
-            DB 5,0FFh,3,02h,12,31h,2,02h,42,31h,0                       ; col 67
+            DB 4,0FFh,1,02h,2,31h,1,02h,13,31h,2,02h,41,31h,0
+            DB 5,0FFh,3,02h,12,31h,2,02h,42,31h,0
+            DB 5,0FFh,3,02h,12,31h,2,02h,42,31h,0
             DB 4,0FFh,3,02h,13,31h,2,02h,42,31h,0                       ; col 68
-            DB 4,0FFh,3,02h,12,31h,3,02h,42,31h,0                       ; col 69
-            DB 3,0FFh,2,02h,13,31h,4,02h,42,31h,0                       ; col 70
-            DB 3,0FFh,2,02h,5,31h,1,02h,7,31h,5,02h,41,31h,0            ; col 71
+            DB 4,0FFh,3,02h,12,31h,3,02h,42,31h,0
+            DB 3,0FFh,2,02h,13,31h,4,02h,42,31h,0
+            DB 3,0FFh,2,02h,5,31h,1,02h,7,31h,5,02h,41,31h,0
             DB 2,0FFh,2,02h,6,31h,1,02h,6,31h,6,02h,41,31h,0            ; col 72
-            DB 2,0FFh,2,02h,6,31h,1,02h,6,31h,5,02h,42,31h,0            ; col 73
-            DB 2,0FFh,2,02h,6,31h,1,02h,5,31h,6,02h,42,31h,0            ; col 74
-            DB 3,0FFh,1,02h,6,31h,2,02h,3,31h,8,02h,41,31h,0            ; col 75
+            DB 2,0FFh,2,02h,6,31h,1,02h,6,31h,5,02h,42,31h,0
+            DB 2,0FFh,2,02h,6,31h,1,02h,5,31h,6,02h,42,31h,0
+            DB 3,0FFh,1,02h,6,31h,2,02h,3,31h,8,02h,41,31h,0
             DB 4,0FFh,1,02h,2,31h,5,02h,2,31h,9,02h,41,31h,0            ; col 76
-            DB 4,0FFh,8,02h,2,31h,8,02h,42,31h,0                        ; col 77
-            DB 6,0FFh,16,02h,42,31h,0                                   ; col 78
-            DB 6,0FFh,15,02h,43,31h,0                                   ; col 79
+            DB 4,0FFh,8,02h,2,31h,8,02h,42,31h,0
+            DB 6,0FFh,16,02h,42,31h,0
+            DB 6,0FFh,15,02h,43,31h,0
             DB 8,0FFh,13,02h,43,31h,0                                   ; col 80
-            DB 8,0FFh,12,02h,5,31h,1,02h,38,31h,0                       ; col 81
-            DB 9,0FFh,11,02h,5,31h,1,02h,38,31h,0                       ; col 82
-            DB 9,0FFh,10,02h,5,31h,1,02h,39,31h,0                       ; col 83
+            DB 8,0FFh,12,02h,5,31h,1,02h,38,31h,0
+            DB 9,0FFh,11,02h,5,31h,1,02h,38,31h,0
+            DB 9,0FFh,10,02h,5,31h,1,02h,39,31h,0
             DB 11,0FFh,8,02h,5,31h,1,02h,39,31h,0                       ; col 84
-            DB 11,0FFh,7,02h,5,31h,2,02h,39,31h,0                       ; col 85
-            DB 12,0FFh,6,02h,5,31h,2,02h,39,31h,0                       ; col 86
-            DB 12,0FFh,6,02h,4,31h,3,02h,39,31h,0                       ; col 87
+            DB 11,0FFh,7,02h,5,31h,2,02h,39,31h,0
+            DB 12,0FFh,6,02h,5,31h,2,02h,39,31h,0
+            DB 12,0FFh,6,02h,4,31h,3,02h,39,31h,0
             DB 13,0FFh,6,02h,2,31h,3,02h,40,31h,0                       ; col 88
-            DB 14,0FFh,5,02h,1,31h,4,02h,40,31h,0                       ; col 89
-            DB 14,0FFh,9,02h,41,31h,0                                   ; col 90
-            DB 15,0FFh,8,02h,41,31h,0                                   ; col 91
+            DB 14,0FFh,5,02h,1,31h,4,02h,40,31h,0
+            DB 14,0FFh,9,02h,41,31h,0
+            DB 15,0FFh,8,02h,41,31h,0
             DB 15,0FFh,9,02h,40,31h,0                                   ; col 92
-            DB 16,0FFh,7,02h,41,31h,0                                   ; col 93
-            DB 16,0FFh,7,02h,8,31h,1,02h,32,31h,0                       ; col 94
-            DB 16,0FFh,8,02h,7,31h,1,02h,32,31h,0                       ; col 95
+            DB 16,0FFh,7,02h,41,31h,0
+            DB 16,0FFh,7,02h,8,31h,1,02h,32,31h,0
+            DB 16,0FFh,8,02h,7,31h,1,02h,32,31h,0
             DB 17,0FFh,8,02h,5,31h,1,02h,33,31h,0                       ; col 96
-            DB 18,0FFh,6,02h,6,31h,1,02h,33,31h,0                       ; col 97
-            DB 18,0FFh,6,02h,6,31h,1,02h,33,31h,0                       ; col 98
-            DB 18,0FFh,5,02h,6,31h,1,02h,34,31h,0                       ; col 99
+            DB 18,0FFh,6,02h,6,31h,1,02h,33,31h,0
+            DB 18,0FFh,6,02h,6,31h,1,02h,33,31h,0
+            DB 18,0FFh,5,02h,6,31h,1,02h,34,31h,0
             DB 19,0FFh,4,02h,6,31h,1,02h,34,31h,0                       ; col 100
-            DB 19,0FFh,3,02h,6,31h,2,02h,34,31h,0                       ; col 101
-            DB 20,0FFh,2,02h,2,31h,1,02h,3,31h,2,02h,34,31h,0           ; col 102
-            DB 20,0FFh,2,02h,1,31h,2,02h,1,31h,3,02h,35,31h,0           ; col 103
+            DB 19,0FFh,3,02h,6,31h,2,02h,34,31h,0
+            DB 20,0FFh,2,02h,2,31h,1,02h,3,31h,2,02h,34,31h,0
+            DB 20,0FFh,2,02h,1,31h,2,02h,1,31h,3,02h,35,31h,0
             DB 21,0FFh,4,02h,1,31h,2,02h,4,31h,1,02h,2,31h,1,02h,28,31h,0 ; col 104
-            DB 21,0FFh,7,02h,4,31h,2,02h,1,31h,1,02h,28,31h,0           ; col 105
-            DB 22,0FFh,5,02h,4,31h,4,02h,29,31h,0                       ; col 106
-            DB 22,0FFh,5,02h,4,31h,4,02h,29,31h,0                       ; col 107
+            DB 21,0FFh,7,02h,4,31h,2,02h,1,31h,1,02h,28,31h,0
+            DB 22,0FFh,5,02h,4,31h,4,02h,29,31h,0
+            DB 22,0FFh,5,02h,4,31h,4,02h,29,31h,0
             DB 23,0FFh,4,02h,5,31h,2,02h,30,31h,0                       ; col 108
-            DB 23,0FFh,3,02h,6,31h,1,02h,31,31h,0                       ; col 109
-            DB 23,0FFh,2,02h,39,31h,0                                   ; col 110
-            DB 24,0FFh,1,02h,9,31h,1,02h,29,31h,0                       ; col 111
+            DB 23,0FFh,3,02h,6,31h,1,02h,31,31h,0
+            DB 23,0FFh,2,02h,39,31h,0
+            DB 24,0FFh,1,02h,9,31h,1,02h,29,31h,0
             DB 24,0FFh,10,31h,1,02h,29,31h,0                            ; col 112
-            DB 24,0FFh,10,31h,1,02h,29,31h,0                            ; col 113
-            DB 23,0FFh,41,31h,0                                         ; col 114
-            DB 23,0FFh,8,31h,1,02h,32,31h,0                             ; col 115
+            DB 24,0FFh,10,31h,1,02h,29,31h,0
+            DB 23,0FFh,41,31h,0
+            DB 23,0FFh,8,31h,1,02h,32,31h,0
             DB 22,0FFh,9,31h,1,02h,32,31h,0                             ; col 116
-            DB 22,0FFh,42,31h,0                                         ; col 117
-            DB 21,0FFh,8,31h,1,02h,34,31h,0                             ; col 118
-            DB 21,0FFh,8,31h,1,02h,34,31h,0                             ; col 119
+            DB 22,0FFh,42,31h,0
+            DB 21,0FFh,8,31h,1,02h,34,31h,0
+            DB 21,0FFh,8,31h,1,02h,34,31h,0
             DB 19,0FFh,9,31h,1,02h,35,31h,0                             ; col 120
-            DB 19,0FFh,9,31h,1,02h,35,31h,0                             ; col 121
-            DB 18,0FFh,46,31h,0                                         ; col 122
-            DB 16,0FFh,2,02h,21,31h,1,02h,24,31h,0                      ; col 123
+            DB 19,0FFh,9,31h,1,02h,35,31h,0
+            DB 18,0FFh,46,31h,0
+            DB 16,0FFh,2,02h,21,31h,1,02h,24,31h,0
             DB 16,0FFh,2,02h,21,31h,1,02h,24,31h,0                      ; col 124
-            DB 16,0FFh,3,02h,19,31h,1,02h,25,31h,0                      ; col 125
-            DB 17,0FFh,2,02h,6,31h,1,02h,12,31h,1,02h,25,31h,0          ; col 126
-            DB 18,0FFh,2,02h,5,31h,1,02h,11,31h,2,02h,25,31h,0          ; col 127
+            DB 16,0FFh,3,02h,19,31h,1,02h,25,31h,0
+            DB 17,0FFh,2,02h,6,31h,1,02h,12,31h,1,02h,25,31h,0
+            DB 18,0FFh,2,02h,5,31h,1,02h,11,31h,2,02h,25,31h,0
             DB 18,0FFh,4,02h,2,31h,1,02h,12,31h,1,02h,26,31h,0          ; col 128
-            DB 17,0FFh,4,02h,3,31h,1,02h,11,31h,2,02h,26,31h,0          ; col 129
-            DB 17,0FFh,3,02h,8,31h,1,02h,6,31h,3,02h,26,31h,0           ; col 130
-            DB 17,0FFh,2,02h,9,31h,1,02h,6,31h,2,02h,27,31h,0           ; col 131
+            DB 17,0FFh,4,02h,3,31h,1,02h,11,31h,2,02h,26,31h,0
+            DB 17,0FFh,3,02h,8,31h,1,02h,6,31h,3,02h,26,31h,0
+            DB 17,0FFh,2,02h,9,31h,1,02h,6,31h,2,02h,27,31h,0
             DB 16,0FFh,2,02h,9,31h,2,02h,5,31h,3,02h,27,31h,0           ; col 132
-            DB 16,0FFh,3,02h,8,31h,2,02h,5,31h,3,02h,27,31h,0           ; col 133
-            DB 17,0FFh,3,02h,5,31h,3,02h,5,31h,4,02h,27,31h,0           ; col 134
-            DB 18,0FFh,2,02h,5,31h,3,02h,5,31h,5,02h,26,31h,0           ; col 135
+            DB 16,0FFh,3,02h,8,31h,2,02h,5,31h,3,02h,27,31h,0
+            DB 17,0FFh,3,02h,5,31h,3,02h,5,31h,4,02h,27,31h,0
+            DB 18,0FFh,2,02h,5,31h,3,02h,5,31h,5,02h,26,31h,0
             DB 19,0FFh,2,02h,3,31h,3,02h,5,31h,6,02h,26,31h,0           ; col 136
-            DB 19,0FFh,3,02h,1,31h,3,02h,5,31h,6,02h,27,31h,0           ; col 137
-            DB 20,0FFh,6,02h,4,31h,7,02h,27,31h,0                       ; col 138
-            DB 21,0FFh,4,02h,4,31h,7,02h,28,31h,0                       ; col 139
+            DB 19,0FFh,3,02h,1,31h,3,02h,5,31h,6,02h,27,31h,0
+            DB 20,0FFh,6,02h,4,31h,7,02h,27,31h,0
+            DB 21,0FFh,4,02h,4,31h,7,02h,28,31h,0
             DB 22,0FFh,3,02h,3,31h,7,02h,29,31h,0                       ; col 140
-            DB 22,0FFh,3,02h,3,31h,7,02h,29,31h,0                       ; col 141
-            DB 23,0FFh,3,02h,1,31h,9,02h,28,31h,0                       ; col 142
-            DB 23,0FFh,13,02h,28,31h,0                                  ; col 143
+            DB 22,0FFh,3,02h,3,31h,7,02h,29,31h,0
+            DB 23,0FFh,3,02h,1,31h,9,02h,28,31h,0
+            DB 23,0FFh,13,02h,28,31h,0
             DB 24,0FFh,11,02h,29,31h,0                                  ; col 144
-            DB 25,0FFh,9,02h,30,31h,0                                   ; col 145
-            DB 25,0FFh,9,02h,30,31h,0                                   ; col 146
-            DB 26,0FFh,9,02h,29,31h,0                                   ; col 147
+            DB 25,0FFh,9,02h,30,31h,0
+            DB 25,0FFh,9,02h,30,31h,0
+            DB 26,0FFh,9,02h,29,31h,0
             DB 26,0FFh,9,02h,29,31h,0                                   ; col 148
-            DB 27,0FFh,9,02h,28,31h,0                                   ; col 149
-            DB 27,0FFh,8,02h,9,31h,1,02h,19,31h,0                       ; col 150
-            DB 28,0FFh,7,02h,9,31h,1,02h,19,31h,0                       ; col 151
+            DB 27,0FFh,9,02h,28,31h,0
+            DB 27,0FFh,8,02h,9,31h,1,02h,19,31h,0
+            DB 28,0FFh,7,02h,9,31h,1,02h,19,31h,0
             DB 28,0FFh,8,02h,28,31h,0                                   ; col 152
-            DB 29,0FFh,7,02h,6,31h,1,02h,21,31h,0                       ; col 153
-            DB 29,0FFh,6,02h,7,31h,1,02h,21,31h,0                       ; col 154
-            DB 30,0FFh,6,02h,5,31h,1,02h,22,31h,0                       ; col 155
+            DB 29,0FFh,7,02h,6,31h,1,02h,21,31h,0
+            DB 29,0FFh,6,02h,7,31h,1,02h,21,31h,0
+            DB 30,0FFh,6,02h,5,31h,1,02h,22,31h,0
             DB 31,0FFh,5,02h,5,31h,1,02h,22,31h,0                       ; col 156
-            DB 32,0FFh,5,02h,4,31h,1,02h,22,31h,0                       ; col 157
-            DB 32,0FFh,5,02h,3,31h,2,02h,22,31h,0                       ; col 158
-            DB 33,0FFh,4,02h,3,31h,1,02h,23,31h,0                       ; col 159
+            DB 32,0FFh,5,02h,4,31h,1,02h,22,31h,0
+            DB 32,0FFh,5,02h,3,31h,2,02h,22,31h,0
+            DB 33,0FFh,4,02h,3,31h,1,02h,23,31h,0
             DB 33,0FFh,5,02h,1,31h,2,02h,23,31h,0                       ; col 160
-            DB 33,0FFh,5,02h,1,31h,2,02h,23,31h,0                       ; col 161
-            DB 34,0FFh,6,02h,24,31h,0                                   ; col 162
-            DB 34,0FFh,6,02h,24,31h,0                                   ; col 163
+            DB 33,0FFh,5,02h,1,31h,2,02h,23,31h,0
+            DB 34,0FFh,6,02h,24,31h,0
+            DB 34,0FFh,6,02h,24,31h,0
             DB 34,0FFh,5,02h,25,31h,0                                   ; col 164
-            DB 34,0FFh,5,02h,25,31h,0                                   ; col 165
-            DB 34,0FFh,1,31h,3,02h,26,31h,0                             ; col 166
-            DB 34,0FFh,1,31h,4,02h,25,31h,0                             ; col 167
+            DB 34,0FFh,5,02h,25,31h,0
+            DB 34,0FFh,1,31h,3,02h,26,31h,0
+            DB 34,0FFh,1,31h,4,02h,25,31h,0
             DB 33,0FFh,3,31h,3,02h,25,31h,0                             ; col 168
-            DB 33,0FFh,3,31h,3,02h,25,31h,0                             ; col 169
-            DB 33,0FFh,4,31h,3,02h,24,31h,0                             ; col 170
-            DB 32,0FFh,5,31h,3,02h,24,31h,0                             ; col 171
+            DB 33,0FFh,3,31h,3,02h,25,31h,0
+            DB 33,0FFh,4,31h,3,02h,24,31h,0
+            DB 32,0FFh,5,31h,3,02h,24,31h,0
             DB 32,0FFh,6,31h,1,02h,25,31h,0                             ; col 172
-            DB 32,0FFh,6,31h,1,02h,25,31h,0                             ; col 173
-            DB 32,0FFh,6,31h,1,02h,25,31h,0                             ; col 174
-            DB 31,0FFh,7,31h,1,02h,25,31h,0                             ; col 175
+            DB 32,0FFh,6,31h,1,02h,25,31h,0
+            DB 32,0FFh,6,31h,1,02h,25,31h,0
+            DB 31,0FFh,7,31h,1,02h,25,31h,0
             DB 31,0FFh,8,31h,1,02h,24,31h,0                             ; col 176
-            DB 31,0FFh,8,31h,1,02h,24,31h,0                             ; col 177
-            DB 29,0FFh,11,31h,1,02h,23,31h,0                            ; col 178
-            DB 29,0FFh,11,31h,1,02h,23,31h,0                            ; col 179
+            DB 31,0FFh,8,31h,1,02h,24,31h,0
+            DB 29,0FFh,11,31h,1,02h,23,31h,0
+            DB 29,0FFh,11,31h,1,02h,23,31h,0
             DB 28,0FFh,36,31h,0                                         ; col 180
-            DB 27,0FFh,37,31h,0                                         ; col 181
-            DB 27,0FFh,37,31h,0                                         ; col 182
-            DB 26,0FFh,38,31h,0                                         ; col 183
+            DB 27,0FFh,37,31h,0
+            DB 27,0FFh,37,31h,0
+            DB 26,0FFh,38,31h,0
             DB 24,0FFh,40,31h,0                                         ; col 184
-            DB 24,0FFh,40,31h,0                                         ; col 185
-            DB 22,0FFh,42,31h,0                                         ; col 186
-            DB 22,0FFh,42,31h,0                                         ; col 187
+            DB 24,0FFh,40,31h,0
+            DB 22,0FFh,42,31h,0
+            DB 22,0FFh,42,31h,0
             DB 23,0FFh,7,31h,1,02h,33,31h,0                             ; col 188
-            DB 23,0FFh,7,31h,1,02h,33,31h,0                             ; col 189
-            DB 24,0FFh,6,31h,2,02h,32,31h,0                             ; col 190
-            DB 24,0FFh,1,02h,5,31h,2,02h,32,31h,0                       ; col 191
+            DB 23,0FFh,7,31h,1,02h,33,31h,0
+            DB 24,0FFh,6,31h,2,02h,32,31h,0
+            DB 24,0FFh,1,02h,5,31h,2,02h,32,31h,0
             DB 22,0FFh,3,02h,3,31h,3,02h,33,31h,0                       ; col 192
-            DB 22,0FFh,2,02h,3,31h,4,02h,33,31h,0                       ; col 193
-            DB 22,0FFh,3,02h,1,31h,4,02h,34,31h,0                       ; col 194
-            DB 23,0FFh,6,02h,35,31h,0                                   ; col 195
+            DB 22,0FFh,2,02h,3,31h,4,02h,33,31h,0
+            DB 22,0FFh,3,02h,1,31h,4,02h,34,31h,0
+            DB 23,0FFh,6,02h,35,31h,0
             DB 24,0FFh,6,02h,34,31h,0                                   ; col 196
-            DB 25,0FFh,4,02h,35,31h,0                                   ; col 197
-            DB 25,0FFh,3,02h,4,31h,1,02h,31,31h,0                       ; col 198
-            DB 26,0FFh,2,02h,4,31h,1,02h,31,31h,0                       ; col 199
+            DB 25,0FFh,4,02h,35,31h,0
+            DB 25,0FFh,3,02h,4,31h,1,02h,31,31h,0
+            DB 26,0FFh,2,02h,4,31h,1,02h,31,31h,0
             DB 26,0FFh,3,02h,2,31h,1,02h,32,31h,0                       ; col 200
-            DB 27,0FFh,2,02h,2,31h,1,02h,32,31h,0                       ; col 201
-            DB 28,0FFh,1,02h,1,31h,1,02h,33,31h,0                       ; col 202
-            DB 28,0FFh,3,02h,33,31h,0                                   ; col 203
+            DB 27,0FFh,2,02h,2,31h,1,02h,32,31h,0
+            DB 28,0FFh,1,02h,1,31h,1,02h,33,31h,0
+            DB 28,0FFh,3,02h,33,31h,0
             DB 29,0FFh,2,02h,33,31h,0                                   ; col 204
-            DB 29,0FFh,2,02h,33,31h,0                                   ; col 205
-            DB 30,0FFh,34,31h,0                                         ; col 206
-            DB 30,0FFh,34,31h,0                                         ; col 207
+            DB 29,0FFh,2,02h,33,31h,0
+            DB 30,0FFh,34,31h,0
+            DB 30,0FFh,34,31h,0
             DB 30,0FFh,34,31h,0                                         ; col 208
-            DB 29,0FFh,35,31h,0                                         ; col 209
-            DB 28,0FFh,36,31h,0                                         ; col 210
-            DB 28,0FFh,36,31h,0                                         ; col 211
+            DB 29,0FFh,35,31h,0
+            DB 28,0FFh,36,31h,0
+            DB 28,0FFh,36,31h,0
             DB 27,0FFh,2,31h,1,02h,34,31h,0                             ; col 212
-            DB 26,0FFh,3,31h,1,02h,34,31h,0                             ; col 213
-            DB 25,0FFh,3,31h,1,02h,35,31h,0                             ; col 214
-            DB 25,0FFh,3,31h,1,02h,35,31h,0                             ; col 215
+            DB 26,0FFh,3,31h,1,02h,34,31h,0
+            DB 25,0FFh,3,31h,1,02h,35,31h,0
+            DB 25,0FFh,3,31h,1,02h,35,31h,0
             DB 24,0FFh,40,31h,0                                         ; col 216
-            DB 24,0FFh,40,31h,0                                         ; col 217
-            DB 23,0FFh,41,31h,0                                         ; col 218
-            DB 22,0FFh,42,31h,0                                         ; col 219
+            DB 24,0FFh,40,31h,0
+            DB 23,0FFh,41,31h,0
+            DB 22,0FFh,42,31h,0
             DB 21,0FFh,43,31h,0                                         ; col 220
-            DB 20,0FFh,3,31h,1,02h,40,31h,0                             ; col 221
-            DB 19,0FFh,3,31h,2,02h,40,31h,0                             ; col 222
-            DB 18,0FFh,4,31h,1,02h,41,31h,0                             ; col 223
+            DB 20,0FFh,3,31h,1,02h,40,31h,0
+            DB 19,0FFh,3,31h,2,02h,40,31h,0
+            DB 18,0FFh,4,31h,1,02h,41,31h,0
             DB 17,0FFh,4,31h,1,02h,42,31h,0                             ; col 224
-            DB 16,0FFh,4,31h,2,02h,42,31h,0                             ; col 225
-            DB 15,0FFh,4,31h,2,02h,43,31h,0                             ; col 226
-            DB 14,0FFh,4,31h,1,02h,45,31h,0                             ; col 227
+            DB 16,0FFh,4,31h,2,02h,42,31h,0
+            DB 15,0FFh,4,31h,2,02h,43,31h,0
+            DB 14,0FFh,4,31h,1,02h,45,31h,0
             DB 12,0FFh,52,31h,0                                         ; col 228
-            DB 11,0FFh,4,31h,2,02h,47,31h,0                             ; col 229
-            DB 9,0FFh,5,31h,2,02h,48,31h,0                              ; col 230
-            DB 9,0FFh,55,31h,0                                          ; col 231
+            DB 11,0FFh,4,31h,2,02h,47,31h,0
+            DB 9,0FFh,5,31h,2,02h,48,31h,0
+            DB 9,0FFh,55,31h,0
             DB 10,0FFh,18,31h,1,02h,35,31h,0                            ; col 232
-            DB 11,0FFh,17,31h,1,02h,35,31h,0                            ; col 233
-            DB 11,0FFh,1,02h,10,31h,1,02h,4,31h,1,02h,36,31h,0          ; col 234
-            DB 9,0FFh,3,02h,10,31h,1,02h,4,31h,1,02h,36,31h,0           ; col 235
+            DB 11,0FFh,17,31h,1,02h,35,31h,0
+            DB 11,0FFh,1,02h,10,31h,1,02h,4,31h,1,02h,36,31h,0
+            DB 9,0FFh,3,02h,10,31h,1,02h,4,31h,1,02h,36,31h,0
             DB 8,0FFh,3,02h,6,31h,1,02h,9,31h,1,02h,36,31h,0            ; col 236
-            DB 8,0FFh,2,02h,6,31h,1,02h,10,31h,1,02h,36,31h,0           ; col 237
-            DB 9,0FFh,2,02h,5,31h,1,02h,47,31h,0                        ; col 238
-            DB 9,0FFh,3,02h,3,31h,1,02h,48,31h,0                        ; col 239
+            DB 8,0FFh,2,02h,6,31h,1,02h,10,31h,1,02h,36,31h,0
+            DB 9,0FFh,2,02h,5,31h,1,02h,47,31h,0
+            DB 9,0FFh,3,02h,3,31h,1,02h,48,31h,0
             DB 10,0FFh,3,02h,1,31h,2,02h,5,31h,1,02h,4,31h,1,02h,37,31h,0 ; col 240
-            DB 11,0FFh,5,02h,5,31h,1,02h,4,31h,1,02h,37,31h,0           ; col 241
-            DB 13,0FFh,2,02h,5,31h,1,02h,4,31h,2,02h,37,31h,0           ; col 242
-            DB 14,0FFh,3,02h,2,31h,2,02h,3,31h,3,02h,37,31h,0           ; col 243
+            DB 11,0FFh,5,02h,5,31h,1,02h,4,31h,1,02h,37,31h,0
+            DB 13,0FFh,2,02h,5,31h,1,02h,4,31h,2,02h,37,31h,0
+            DB 14,0FFh,3,02h,2,31h,2,02h,3,31h,3,02h,37,31h,0
             DB 14,0FFh,8,02h,1,31h,3,02h,38,31h,0                       ; col 244
-            DB 16,0FFh,6,02h,1,31h,2,02h,39,31h,0                       ; col 245
-            DB 17,0FFh,9,02h,38,31h,0                                   ; col 246
-            DB 17,0FFh,8,02h,39,31h,0                                   ; col 247
+            DB 16,0FFh,6,02h,1,31h,2,02h,39,31h,0
+            DB 17,0FFh,9,02h,38,31h,0
+            DB 17,0FFh,8,02h,39,31h,0
             DB 19,0FFh,6,02h,39,31h,0                                   ; col 248
-            DB 20,0FFh,5,02h,39,31h,0                                   ; col 249
-            DB 21,0FFh,4,02h,39,31h,0                                   ; col 250
-            DB 21,0FFh,4,02h,39,31h,0                                   ; col 251
+            DB 20,0FFh,5,02h,39,31h,0
+            DB 21,0FFh,4,02h,39,31h,0
+            DB 21,0FFh,4,02h,39,31h,0
             DB 22,0FFh,2,02h,40,31h,0                                   ; col 252
-            DB 22,0FFh,2,02h,40,31h,0                                   ; col 253
-            DB 23,0FFh,1,02h,40,31h,0                                   ; col 254
+            DB 22,0FFh,2,02h,40,31h,0
+            DB 23,0FFh,1,02h,40,31h,0
             DB 24,0FFh,40,31h,0                                         ; col 255
 
-; Tabela de colunas: a entrada j aponta para a coluna (j mod 256).
-; Tem 256 + 320 entradas: desenhar uma tela inteira a partir de
-; qualquer scroll (0 .. 255) nunca precisa testar a emenda.
+; A entrada j aponta para a coluna (j mod 256). As 256 + 320 entradas
+; permitem desenhar a tela com qualquer scroll (0..255) sem testar a emenda.
 front_cols  DW front_rle + 0, front_rle + 5, front_rle + 10, front_rle + 15, front_rle + 20, front_rle + 25
             DW front_rle + 30, front_rle + 35, front_rle + 44, front_rle + 53, front_rle + 62, front_rle + 67
             DW front_rle + 72, front_rle + 77, front_rle + 82, front_rle + 91, front_rle + 100, front_rle + 109
@@ -1353,7 +1342,7 @@ MAIN PROC
     call BUILD_TERRAIN          ; cenario decodificado uma unica vez
     call KBD_INSTALL            ; estado das teclas; o BIOS continua ativo
 main_menu:
-    call MENU_RUN               ; AL = opcao escolhida
+    call MENU_RUN
     cmp  al, OPT_PLAY
     jne  main_exit
     call GAME_RUN
@@ -1388,7 +1377,7 @@ mr_frame:
     mov  ax, FRAME_DELAY_US
     call WAIT_FRAME
     call ANIM_STEP
-    call GET_KEY_NB             ; AX = tecla ou 0
+    call GET_KEY_NB
     or   ax, ax
     jz   mr_frame
     cmp  ah, KEY_UP
@@ -1403,13 +1392,13 @@ mr_frame:
 mr_up:
     dec  [menu_sel]
     jns  mr_redraw
-    mov  [menu_sel], MENU_ITEMS - 1     ; volta para a ultima opcao
+    mov  [menu_sel], MENU_ITEMS - 1
     jmp  mr_redraw
 mr_down:
     inc  [menu_sel]
     cmp  [menu_sel], MENU_ITEMS
     jb   mr_redraw
-    mov  [menu_sel], OPT_PLAY           ; volta para a primeira opcao
+    mov  [menu_sel], OPT_PLAY
 mr_redraw:
     call DRAW_MENU
     jmp  mr_frame
@@ -1422,10 +1411,8 @@ MENU_RUN ENDP
 
 ;------------------------------------------------------------------------------
 ; GAME_RUN
-; Funcao : atualiza tempo, objetos/salto e terreno; ESC retorna ao menu.
-;          Tempo ou vidas zerados mostram Game Over antes do retorno.
-;          O quadro e montado em back_buf e so entao copiado para a tela
-;          (PRESENT_BUFFER); a barra de status e desenhada direto na tela.
+; Funcao : executa a partida; ESC volta ao menu e tempo/vidas zerados abrem Game Over.
+;          Monta terreno e objetos em back_buf; a barra vai direto para a tela.
 ; Entrada: nenhuma
 ; Saida  : estado da partida atualizado (registradores preservados)
 ; Usa    : AX, CX, DI; demais registradores usados pelas rotinas chamadas
@@ -1448,17 +1435,17 @@ gr_frame:
     mov  cx, GAME_OBJS
     call ERASE_OBJECTS
     mov  [draw_seg], VIDEO_SEG  ; GAME_STEP atualiza score/vidas na tela
-    call GET_FRAME_KEY          ; AX = tecla do quadro ou 0 (esvazia o buffer)
+    call GET_FRAME_KEY
     cmp  ah, KEY_ESC
     je   gr_done
     call GAME_STEP
     ; monta o quadro novo no buffer: terreno -> objetos
     mov  ax, SEG back_buf
     mov  [draw_seg], ax
-    call DRAW_TERRAIN           ; recompoe montanhas e pista apagadas
+    call DRAW_TERRAIN
     call DRAW_OBJECTS
     mov  [draw_seg], VIDEO_SEG
-    call PRESENT_BUFFER         ; mostra o quadro completo de uma vez
+    call PRESENT_BUFFER
     mov  ax, GAME_FRAME_US
     call WAIT_FRAME
     jmp  gr_frame
@@ -1471,8 +1458,7 @@ GAME_RUN ENDP
 
 ;------------------------------------------------------------------------------
 ; GAME_INIT
-; Funcao : coloca a partida no estado inicial (score, vidas, tempo, scroll
-;          do terreno, salto, relogio e tabela de objetos com o primeiro grupo)
+; Funcao : reinicia placar, vidas, tempo, scroll, salto e objetos da partida
 ; Entrada: nenhuma
 ; Saida  : variaveis da partida e game_tab inicializadas (registradores preservados)
 ; Usa    : AX, CX, SI, DI; rotinas chamadas preservam seus registradores
@@ -1509,14 +1495,10 @@ GAME_INIT ENDP
 
 ;------------------------------------------------------------------------------
 ; GAME_STEP
-; Funcao : define as velocidades pelas setas e controla os limites e o salto.
-;          MOVE_OBJECTS continua sendo a unica rotina que aplica velocidades.
-;          Seta pressionada (key_state) = JEEP_SPEED pixels a cada quadro,
-;          na mesma base de tempo do terreno e das naves.
-;          OBJ_VY < 0 = subida; Y = topo e VY = 0 = topo; VY > 0 = descida.
-;          O topo conta o deslocamento do terreno, mesmo sem seta horizontal.
-;          Move naves/obstaculos/tiros, resolve colisoes/pontos, dispara
-;          (ESPACO e naves) e avanca o scroll.
+; Funcao : controla movimento, salto, tiros, colisoes, pontos e scroll.
+;          As setas definem VX por quadro; MOVE_OBJECTS aplica as velocidades.
+;          No salto, VY < 0 sobe, VY = 0 no topo espera, VY > 0 desce.
+;          A espera no topo conta o scroll, mesmo sem movimento horizontal do jipe.
 ; Entrada: AH = scan code lido no quadro ou 0 (garante saltos e tiros de
 ;          toque curto); key_state, game_tab e variaveis da partida
 ; Saida  : objetos, salto, scroll, score e vidas atualizados (registradores salvos)
@@ -1614,7 +1596,7 @@ RANDOM_RANGE PROC
     mul  bx
     add  ax, RANDOM_ADD
     mov  [random_seed], ax
-    xor  al, ah                 ; mistura os bytes para sorteios de 2/4 tipos
+    xor  al, ah                 ; mistura os bytes para evitar repeticoes nos sorteios de 2/4 tipos
     xor  dx, dx
     div  cx
     mov  ax, dx
@@ -1625,9 +1607,9 @@ RANDOM_RANGE ENDP
 
 ;------------------------------------------------------------------------------
 ; SHIPS_STEP
-; Funcao : desativa naves totalmente fora da tela; se nao sobrou nenhuma,
-;          sorteia um grupo do mesmo tipo. X inicial aleatorio na metade
-;          direita, com SHIP_GAP pixels livres; cada Y e sorteado separadamente.
+; Funcao : remove naves fora da tela e gera outro grupo quando todas saem ou morrem.
+;          O grupo tem tipo comum, X sorteado na metade direita, SHIP_GAP
+;          pixels livres entre naves e Y sorteado para cada uma.
 ; Entrada: game_tab, random_seed (chamar depois de MOVE_OBJECTS)
 ; Saida  : vagas das naves e semente atualizadas; registradores preservados
 ; Usa    : AX, BX, CX, DX, SI, DI, BP
@@ -1832,9 +1814,8 @@ OBSTACLES_STEP ENDP
 
 ;------------------------------------------------------------------------------
 ; JEEP_DIE
-; Funcao : perda de uma vida (obstaculo ou tiro de nave): desconta a vida,
-;          redesenha os coracoes e recoloca o jipe no registro inicial
-;          (X = JEEP_START_X, no chao), cancelando um salto em andamento
+; Funcao : desconta uma vida, atualiza os coracoes e restaura o jipe
+;          em JEEP_START_X, no chao, cancelando o salto
 ; Entrada: lives, game_tab0 (registro inicial do jipe)
 ; Saida  : lives, coracoes, jipe e jump_top_left atualizados (registradores salvos)
 ; Usa    : CX, SI, DI (preservados)
@@ -1850,7 +1831,7 @@ JEEP_DIE PROC
     mov  si, OFFSET game_tab0
     mov  di, OFFSET game_tab
     mov  cx, OBJ_TAM
-    call COPY_BYTES             ; restaura somente o registro inicial do jipe
+    call COPY_BYTES
     mov  [jump_top_left], 0
 jd_done:
     pop  di
@@ -1861,9 +1842,8 @@ JEEP_DIE ENDP
 
 ;------------------------------------------------------------------------------
 ; FIND_HIT
-; Funcao : procura o primeiro objeto ativo de uma lista cujo retangulo se
-;          sobrepoe ao do objeto SI (RECT_HIT com retangulos completos).
-;          Os alvos podem estar intercalados na tabela (passo em BP).
+; Funcao : busca o primeiro alvo ativo que colide com SI, sem estender retangulos.
+;          O passo em BP permite percorrer alvos intercalados na tabela.
 ; Entrada: SI = objeto que atinge (DS), DI = primeiro alvo,
 ;          CX = quantidade de alvos, BP = bytes entre um alvo e o proximo
 ; Saida  : CF = 1 e DI = alvo atingido; CF = 0 e DI preservado se nenhum
@@ -1899,8 +1879,7 @@ FIND_HIT ENDP
 
 ;------------------------------------------------------------------------------
 ; SHOT_SPAWN
-; Funcao : ocupa uma vaga de tiro, se estiver livre, copiando o molde do
-;          tiro e definindo a posicao inicial (um tiro por vaga no ar)
+; Funcao : copia o molde e define a posicao do tiro apenas se a vaga estiver livre
 ; Entrada: SI = molde (OBJ_TAM bytes no DS), DI = vaga em game_tab,
 ;          AX = x inicial, BX = y inicial
 ; Saida  : vaga preenchida se estava INATIVA; senao nada muda
@@ -1922,9 +1901,8 @@ SHOT_SPAWN ENDP
 
 ;------------------------------------------------------------------------------
 ; JEEP_FIRE
-; Funcao : com ESPACO, dispara ao mesmo tempo o canhao frontal (a direita do
-;          jipe, na linha FSHOT_DY) e o superior (acima do canhao do teto).
-;          Cada canhao so dispara quando o seu tiro anterior terminou.
+; Funcao : com ESPACO, tenta disparar os dois canhoes a partir do jipe.
+;          Cada canhao espera o tiro anterior terminar; o superior nasce acima do teto.
 ; Entrada: AH = scan code do quadro ou 0; key_state; game_tab (jipe)
 ; Saida  : vagas FSHOT_SLOT/USHOT_SLOT atualizadas (registradores preservados)
 ; Usa    : AX, BX, SI, DI (preservados)
@@ -1937,7 +1915,7 @@ JEEP_FIRE PROC
     cmp  ah, KEY_SPACE
     je   jf_fire                ; toque lido no buffer neste quadro
     cmp  [key_state + KEY_SPACE], KEY_PRESSED
-    jne  jf_done                ; ESPACO solto
+    jne  jf_done
 jf_fire:
     ; canhao frontal
     mov  ax, word ptr [game_tab + OBJ_X]
@@ -1993,7 +1971,7 @@ sf_next:
     jg   sf_skip
     push cx
     mov  cx, SHIP_FIRE_CHANCE
-    call RANDOM_RANGE           ; AX = 0 .. SHIP_FIRE_CHANCE - 1
+    call RANDOM_RANGE
     pop  cx
     or   ax, ax
     jnz  sf_skip
@@ -2001,7 +1979,7 @@ sf_next:
     mov  ax, [bx + OBJ_X]
     add  ax, SSHOT_DX           ; centralizado sob a nave
     mov  bx, [bx + OBJ_Y]
-    add  bx, SHIP_H             ; logo abaixo da nave
+    add  bx, SHIP_H
     mov  si, OFFSET sshot_tab0
     call SHOT_SPAWN
     pop  bx
@@ -2019,13 +1997,11 @@ SHIPS_FIRE ENDP
 
 ;------------------------------------------------------------------------------
 ; SHOTS_STEP
-; Funcao : trata os tiros ja movidos por MOVE_OBJECTS:
-;          - frontal: termina apos FSHOT_RANGE pixels ou na primeira rocha;
-;            a rocha perde um tiro de resistencia (ROCK_INDESTR nao perde) e,
-;            destruida, rende OBST_POINTS se ainda nao estava resolvida;
-;          - superior: termina acima de USHOT_MIN_Y ou na primeira nave, que
-;            e destruida e rende SHIP_POINTS;
-;          - naves: terminam na pista ou no jipe, que perde uma vida.
+; Funcao : resolve limites e colisoes dos tiros apos MOVE_OBJECTS.
+;          Frontal: alcance FSHOT_RANGE; para na rocha e reduz sua resistencia,
+;          exceto ROCK_INDESTR. Destruir rende OBST_POINTS se ainda nao resolvida.
+;          Superior: para acima de USHOT_MIN_Y ou destroi uma nave (+SHIP_POINTS).
+;          Tiros das naves: param na pista ou atingem o jipe, tirando uma vida.
 ; Entrada: game_tab, score, lives
 ; Saida  : tiros, alvos, score, vidas e barra atualizados (registradores salvos)
 ; Usa    : AX, CX, SI, DI, BP (preservados); DX e BX via RECT_HIT (preservados)
@@ -2041,14 +2017,14 @@ SHOTS_STEP PROC
     mov  di, OFFSET game_tab + ROCK_FIRST
     mov  cx, OBST_PAIRS
     mov  bp, OBST_PAIR_TAM
-    call FIND_HIT               ; DI = rocha atingida
+    call FIND_HIT
     jnc  sh_up
     mov  word ptr [si + OBJ_ATIVO], INATIVO     ; o tiro para na rocha
     cmp  word ptr [di + OBJ_HITS], ROCK_INDESTR
     je   sh_up                  ; rocha 1: indestrutivel
     dec  word ptr [di + OBJ_HITS]
     jnz  sh_up                  ; rocha 4: falta mais um tiro
-    mov  word ptr [di + OBJ_ATIVO], INATIVO     ; rocha destruida
+    mov  word ptr [di + OBJ_ATIVO], INATIVO
     cmp  word ptr [di + OBJ_RESOLVIDO], 0
     jne  sh_up                  ; ja pontuou ou ja tirou vida
     mov  word ptr [di + OBJ_RESOLVIDO], 1
@@ -2067,9 +2043,9 @@ sh_up:
     mov  di, OFFSET game_tab + SHIP_FIRST
     mov  cx, SHIP_MAX_GROUP
     mov  bp, OBJ_TAM
-    call FIND_HIT               ; DI = nave atingida
+    call FIND_HIT
     jnc  sh_ships
-    mov  word ptr [di + OBJ_ATIVO], INATIVO     ; nave destruida
+    mov  word ptr [di + OBJ_ATIVO], INATIVO
     add  [score], SHIP_POINTS
     call DRAW_SCORE
 sh_up_off:
@@ -2104,9 +2080,8 @@ SHOTS_STEP ENDP
 
 ;------------------------------------------------------------------------------
 ; UPDATE_TIME
-; Funcao : acumula centesimos do relogio DOS, desconta segundos completos
-;          (inclusive se um quadro demorar mais de 1 s) e atualiza so o tempo.
-;          Corrige a virada do minuto; chamar ao menos uma vez por minuto.
+; Funcao : acumula centesimos do DOS, desconta segundos completos e redesenha o tempo.
+;          Trata quadros demorados e a virada do minuto; chamar ao menos uma vez por minuto.
 ; Entrada: clock_last (CLOCK_UNSET para iniciar), clock_frac, time_left
 ; Saida  : relogio e time_left atualizados, sem ficar negativo; registradores salvos
 ; Usa    : AX, BX, CX, DX (INT 21h/2Ch); DRAW_TIME preserva os demais
@@ -2214,9 +2189,8 @@ DRAW_GAME_SCREEN ENDP
 
 ;------------------------------------------------------------------------------
 ; BUILD_TERRAIN
-; Funcao : monta uma unica vez o cenario completo em terr_buf, com scroll
-;          TERR_SCROLL: o fundo pinta transparencias de preto; a frente
-;          preserva o fundo, cobrindo o restante ate a pista; por fim a pista.
+; Funcao : monta terr_buf uma vez, com TERR_SCROLL: fundo, frente e pista.
+;          Transparencias do fundo viram ceu preto; as da frente preservam o fundo.
 ; Entrada: nenhuma
 ; Saida  : terr_buf preenchido nas linhas TERR_TOP_Y .. SCREEN_H-1
 ;          (registradores e [draw_seg] preservados)
@@ -2225,7 +2199,7 @@ BUILD_TERRAIN PROC
     PUSH_ALL
     push [draw_seg]
     mov  ax, SEG terr_buf
-    mov  [draw_seg], ax         ; as rotinas de desenho escrevem no cache
+    mov  [draw_seg], ax
     mov  bx, OFFSET back_cols
     mov  ax, TERR_SCROLL
     mov  dx, MOUNT_BACK_Y
@@ -2245,13 +2219,9 @@ BUILD_TERRAIN ENDP
 
 ;------------------------------------------------------------------------------
 ; DRAW_TERRAIN
-; Funcao : recompoe montanhas, ceu e pista (apagando crateras e posicoes
-;          antigas) copiando de terr_buf a janela do scroll atual.
-;          O cache tem as colunas 0..SCREEN_W-1 do bitmap repetido; para o
-;          scroll s, cada linha recebe duas partes com REP MOVSW:
-;            cache[s .. SCREEN_W-1]               -> x = 0 .. SCREEN_W-1-s
-;            cache[TERR_WRAP_X .. TERR_WRAP_X+s-1] -> x = SCREEN_W-s .. SCREEN_W-1
-;          (a coluna TERR_WRAP_X do cache repete a coluna 0 do bitmap)
+; Funcao : restaura ceu, montanhas e pista copiando a janela do scroll de terr_buf.
+;          Com scroll s, copia SCREEN_W-s bytes da coluna s e completa com s bytes
+;          da coluna TERR_WRAP_X, que repete a coluna 0 do bitmap.
 ; Entrada: [back_scroll] (= [front_scroll]), [draw_seg] = destino
 ; Saida  : nenhuma (registradores preservados)
 ; Usa    : AX, BX, CX, DX, SI, DI, BP, DS, ES (todos restaurados)
@@ -2266,7 +2236,7 @@ DRAW_TERRAIN PROC
     mov  ax, SEG terr_buf
     mov  ds, ax                 ; DS:SI = cache do cenario
     mov  bp, TERR_FIRST_OFS     ; BP = inicio da linha atual
-    mov  dx, TERR_ROWS          ; DX = linhas restantes
+    mov  dx, TERR_ROWS
     cld
 dt_row:
     ; parte 1: SCREEN_W - s bytes a partir da coluna s do cache
@@ -2277,7 +2247,7 @@ dt_row:
     sub  cx, bx
     shr  cx, 1                  ; CX = words, CF = byte que sobra
     rep  movsw
-    adc  cx, cx                 ; CX = 0 + CF
+    adc  cx, cx                 ; copia o byte restante quando a largura e impar
     rep  movsb
     ; parte 2: s bytes a partir da coluna TERR_WRAP_X (DI ja esta no lugar)
     mov  si, bp
@@ -2287,7 +2257,7 @@ dt_row:
     rep  movsw
     adc  cx, cx
     rep  movsb
-    add  bp, SCREEN_W           ; proxima linha
+    add  bp, SCREEN_W
     dec  dx
     jnz  dt_row
     pop  es
@@ -2329,9 +2299,8 @@ DRAW_SCORE ENDP
 
 ;------------------------------------------------------------------------------
 ; DRAW_LIVES
-; Funcao : apaga a area dos coracoes e desenha o bitmap do numero de vidas
-;          atual, no canto esquerdo da barra (com 0 vidas a area fica
-;          vazia). Cada estado tem a sua largura (tabela heart_ws).
+; Funcao : limpa os coracoes e desenha as vidas atuais, com largura de heart_ws.
+;          Com zero vidas, deixa a area vazia.
 ; Entrada: [lives] (0 .. LIVES_START)
 ; Saida  : nenhuma
 ;------------------------------------------------------------------------------
@@ -2348,8 +2317,8 @@ DRAW_LIVES PROC
     jz   dlv_done
     dec  si
     shl  si, 1                  ; SI = (vidas - 1) * 2 (tabelas de words)
-    mov  cx, [heart_ws + si]    ; CX = largura do estado atual
-    mov  si, [heart_ptrs + si]  ; SI = bitmap do estado atual
+    mov  cx, [heart_ws + si]
+    mov  si, [heart_ptrs + si]
     call DRAW_SPRITE
 dlv_done:
     POP_ALL
@@ -2392,7 +2361,7 @@ DRAW_TITLE PROC
     xor  al, al                 ; area = tela inteira
     mov  ah, TEXT_COLS
     mov  si, OFFSET title_moon
-    call CENTER_TEXT            ; DL = coluna
+    call CENTER_TEXT
     mov  dh, TITLE1_ROW
     mov  cx, TITLE1_LINES
     call PRINT_BLOCK
@@ -2416,7 +2385,6 @@ DRAW_MENU PROC
     xor  di, di                 ; DI = indice da opcao
     mov  dh, MENU_ROW
 dm_item:
-    ; cor da caixa: selecionada ou normal
     mov  bl, COLOR_NORMAL
     mov  ax, di
     cmp  al, [menu_sel]
@@ -2429,10 +2397,10 @@ dm_draw:
     ; texto da opcao, centralizado na linha do meio da caixa
     mov  si, di
     shl  si, 1                  ; SI = indice * 2 (tabela de words)
-    mov  si, [menu_ptrs + si]   ; SI = texto da opcao
+    mov  si, [menu_ptrs + si]
     mov  al, MENU_COL
     mov  ah, MENU_BOX_W
-    call CENTER_TEXT            ; DL = coluna centralizada na caixa
+    call CENTER_TEXT
     inc  dh                     ; linha do meio da caixa
     call PRINT_STRING
     add  dh, MENU_STEP - 1      ; topo da proxima caixa
@@ -2462,8 +2430,7 @@ DRAW_GROUND ENDP
 
 ;------------------------------------------------------------------------------
 ; ANIM_INIT
-; Funcao : copia a tabela inicial (anim_tab0) para a tabela de trabalho
-;          (anim_tab), recolocando naves e jipe nas posicoes iniciais
+; Funcao : restaura naves e jipe do menu copiando anim_tab0 para anim_tab
 ; Entrada: nenhuma
 ; Saida  : anim_tab inicializada
 ;------------------------------------------------------------------------------
@@ -2505,9 +2472,8 @@ COPY_BYTES ENDP
 
 ;------------------------------------------------------------------------------
 ; ANIM_STEP
-; Funcao : avanca um quadro da animacao: apaga, move e redesenha todos os
-;          objetos da anim_tab. Todos andam da esquerda para a direita e,
-;          ao sair pela direita, reaparecem pela esquerda.
+; Funcao : apaga, move e redesenha anim_tab; objetos que saem pela direita
+;          reaparecem pela esquerda.
 ; Entrada: anim_tab
 ; Saida  : anim_tab atualizada e desenhada
 ;------------------------------------------------------------------------------
@@ -2516,10 +2482,10 @@ ANIM_STEP PROC
     push di
     mov  di, OFFSET anim_tab
     mov  cx, ANIM_OBJS
-    call ERASE_OBJECTS          ; apaga nas posicoes antigas
-    call MOVE_OBJECTS           ; aplica as velocidades
-    call WRAP_OBJECTS           ; quem saiu pela direita volta pela esquerda
-    call DRAW_OBJECTS           ; desenha nas posicoes novas
+    call ERASE_OBJECTS
+    call MOVE_OBJECTS
+    call WRAP_OBJECTS
+    call DRAW_OBJECTS
     pop  di
     pop  cx
     ret
@@ -2531,8 +2497,7 @@ ANIM_STEP ENDP
 
 ;------------------------------------------------------------------------------
 ; MOVE_OBJECTS
-; Funcao : soma a velocidade (OBJ_VX, OBJ_VY) a posicao (OBJ_X, OBJ_Y) de
-;          cada objeto ativo da tabela
+; Funcao : aplica OBJ_VX/OBJ_VY a posicao de cada objeto ativo da tabela
 ; Entrada: DI = inicio da tabela (DS), CX = quantidade de registros
 ; Saida  : nenhuma (registradores preservados)
 ;------------------------------------------------------------------------------
@@ -2549,7 +2514,7 @@ mo_next:
     mov  ax, [di + OBJ_VY]
     add  [di + OBJ_Y], ax
 mo_skip:
-    add  di, OBJ_TAM            ; proximo registro
+    add  di, OBJ_TAM
     loop mo_next
 mo_done:
     pop  di
@@ -2580,7 +2545,7 @@ wo_next:
     sub  ax, [di + OBJ_LARG]
     mov  [di + OBJ_X], ax
 wo_skip:
-    add  di, OBJ_TAM            ; proximo registro
+    add  di, OBJ_TAM
     loop wo_next
 wo_done:
     pop  di
@@ -2591,15 +2556,14 @@ WRAP_OBJECTS ENDP
 
 ;------------------------------------------------------------------------------
 ; ERASE_OBJECTS
-; Funcao : apaga cada objeto ativo da tabela pintando o seu retangulo
-;          com COLOR_BG
+; Funcao : apaga o retangulo de cada objeto ativo com COLOR_BG
 ; Entrada: DI = inicio da tabela (DS), CX = quantidade de registros
 ; Saida  : nenhuma (registradores preservados)
 ;------------------------------------------------------------------------------
 ERASE_OBJECTS PROC
     PUSH_ALL
     jcxz eo_done
-    mov  bp, COLOR_BG           ; cor usada para apagar
+    mov  bp, COLOR_BG
 eo_next:
     cmp  word ptr [di + OBJ_ATIVO], INATIVO
     je   eo_skip
@@ -2611,7 +2575,7 @@ eo_next:
     call FILL_RECT
     pop  cx
 eo_skip:
-    add  di, OBJ_TAM            ; proximo registro
+    add  di, OBJ_TAM
     loop eo_next
 eo_done:
     POP_ALL
@@ -2639,7 +2603,7 @@ do_next:
     call DRAW_SPRITE
     pop  cx
 do_skip:
-    add  di, OBJ_TAM            ; proximo registro
+    add  di, OBJ_TAM
     loop do_next
 do_done:
     POP_ALL
@@ -2686,8 +2650,7 @@ WAIT_FRAME ENDP
 
 ;------------------------------------------------------------------------------
 ; SHIP_SPRITE
-; Funcao : devolve o endereco do sprite de um tipo de nave (sera usada na
-;          geracao aleatoria dos grupos de naves)
+; Funcao : obtem o endereco do sprite pelo tipo de nave
 ; Entrada: AL = tipo (0, 1 ou 2)
 ; Saida  : SI = endereco do sprite
 ;------------------------------------------------------------------------------
@@ -2764,18 +2727,18 @@ FILL_RECT PROC
     PUSH_ALL
     push es
     push dx
-    call CLIP_H                 ; AX = x0, CX = largura visivel
+    call CLIP_H
     pop  dx
     cmp  cx, 0
     je   fr_done                ; totalmente fora da tela
     or   dx, dx
-    jz   fr_done                ; altura 0: nada a pintar
-    call CALC_OFFSET            ; DI = inicio na memoria de video
-    mov  bx, dx                 ; BX = linhas restantes
-    mov  dx, cx                 ; DX = largura visivel
+    jz   fr_done
+    call CALC_OFFSET
+    mov  bx, dx
+    mov  dx, cx
     mov  ax, [draw_seg]         ; tela ou buffer
     mov  es, ax
-    mov  ax, bp                 ; AL = cor
+    mov  ax, bp
     cld
 fr_row:
     mov  cx, dx
@@ -2808,13 +2771,13 @@ DRAW_SPRITE PROC
     cmp  cx, 0
     je   dsp_done               ; totalmente fora da tela
     or   di, di
-    jz   dsp_done               ; altura 0: nada a desenhar
+    jz   dsp_done
     add  si, dx                 ; pula colunas cortadas a esquerda
     sub  bp, cx                 ; BP = bytes a pular no fim de cada linha
-    mov  dx, di                 ; DX = altura
-    call CALC_OFFSET            ; DI = inicio na memoria de video
-    mov  bx, dx                 ; BX = linhas restantes
-    mov  dx, cx                 ; DX = largura visivel
+    mov  dx, di
+    call CALC_OFFSET
+    mov  bx, dx
+    mov  dx, cx
     mov  ax, [draw_seg]         ; tela ou buffer
     mov  es, ax
     cld
@@ -2824,7 +2787,7 @@ dsp_pixel:
     lodsb
     cmp  al, TRANSPARENTE
     je   dsp_next
-    mov  es:[di], al            ; enderecamento indireto via DI
+    mov  es:[di], al
 dsp_next:
     inc  di
     loop dsp_pixel
@@ -2841,8 +2804,8 @@ DRAW_SPRITE ENDP
 
 ;------------------------------------------------------------------------------
 ; CLEAR_SCREEN
-; Funcao : pinta a tela inteira com COLOR_BG
-; Entrada: nenhuma
+; Funcao : limpa a tela ou o buffer com COLOR_BG
+; Entrada: [draw_seg] = segmento de destino
 ; Saida  : nenhuma
 ;------------------------------------------------------------------------------
 CLEAR_SCREEN PROC
@@ -2859,13 +2822,9 @@ CLEAR_SCREEN ENDP
 
 ;------------------------------------------------------------------------------
 ; DRAW_RLE_LAYER
-; Funcao : desenha uma camada de terreno guardada em RLE por coluna,
-;          ocupando a largura inteira da tela. A coluna x da tela recebe a
-;          coluna (scroll + x) do bitmap; a tabela de colunas ja vem
-;          estendida (largura + SCREEN_W entradas), entao a emenda do fim
-;          com o inicio do bitmap sai sem nenhum teste.
-;          Cada coluna RLE e uma lista de pares (quantidade, cor), de cima
-;          para baixo, terminada por 0; CL define como tratar transparencias.
+; Funcao : desenha uma camada RLE em toda a largura, a partir do scroll.
+;          Cada coluna tem pares (quantidade, cor), de cima para baixo, ate 0.
+;          A tabela estendida evita testar a emenda; CL controla a transparencia.
 ; Entrada: BX = tabela de colunas da camada (DW, offsets no DS),
 ;          AX = scroll (coluna do bitmap mostrada em x = 0; 0 .. largura-1),
 ;          DX = linha do topo da camada,
@@ -2899,16 +2858,16 @@ rl_run:
     or   al, al
     jz   rl_next                ; 0 = fim da coluna
     mov  cl, al
-    xor  ch, ch                 ; CX = quantidade
-    lodsb                       ; AL = cor
+    xor  ch, ch
+    lodsb
     cmp  al, TRANSPARENTE
     jne  rl_pixel
     cmp  ah, TRANSPARENTE
     je   rl_skip
     mov  al, ah                 ; camada do fundo tambem restaura o ceu
 rl_pixel:
-    mov  es:[di], al            ; enderecamento indireto via DI
-    add  di, SCREEN_W           ; desce uma linha
+    mov  es:[di], al
+    add  di, SCREEN_W
     loop rl_pixel
     jmp  rl_run
 rl_skip:
@@ -2916,8 +2875,8 @@ rl_skip:
     loop rl_skip
     jmp  rl_run
 rl_next:
-    add  bx, WORD_BYTES         ; proxima entrada da tabela
-    inc  bp                     ; proxima coluna da tela
+    add  bx, WORD_BYTES
+    inc  bp
     dec  dx
     jnz  rl_col
     pop  es
@@ -2927,10 +2886,8 @@ DRAW_RLE_LAYER ENDP
 
 ;------------------------------------------------------------------------------
 ; PRESENT_BUFFER
-; Funcao : espera o inicio do retraco vertical e copia o quadro montado em
-;          back_buf (linhas BUF_FIRST_Y .. SCREEN_H-1) para a memoria de
-;          video com REP MOVSW. O monitor so recebe quadros completos.
-;          A barra de status (acima de BUF_FIRST_Y) nao e copiada.
+; Funcao : espera o inicio do retraco vertical e copia back_buf para o video
+;          com REP MOVSW (linhas BUF_FIRST_Y..SCREEN_H-1), sem a barra de status.
 ; Entrada: back_buf com o quadro pronto
 ; Saida  : nenhuma (registradores preservados)
 ; Usa    : AX, CX, DX, SI, DI, DS, ES (todos restaurados)
@@ -3038,8 +2995,7 @@ PRINT_BLOCK ENDP
 
 ;------------------------------------------------------------------------------
 ; PRINT_NUMBER
-; Funcao : escreve um numero sem sinal em decimal com zeros a esquerda
-;          (ex.: 50 com 5 digitos -> "00050")
+; Funcao : escreve um numero sem sinal em decimal, com zeros a esquerda
 ; Entrada: AX = valor, CX = digitos (1 .. NUM_MAX_DIGITS),
 ;          DH = linha, DL = coluna, BL = cor
 ; Saida  : nenhuma
@@ -3048,7 +3004,7 @@ PRINT_NUMBER PROC
     PUSH_ALL
     mov  di, OFFSET num_buf
     add  di, cx
-    mov  byte ptr [di], 0       ; terminador da string
+    mov  byte ptr [di], 0
     mov  si, dx                 ; guarda linha/coluna
     mov  bp, DEC_BASE
 pn_digit:
@@ -3058,8 +3014,8 @@ pn_digit:
     dec  di
     mov  [di], dl               ; digitos gravados da direita p/ esquerda
     loop pn_digit
-    mov  dx, si                 ; DH/DL = linha/coluna
-    mov  si, di                 ; SI = primeiro digito
+    mov  dx, si
+    mov  si, di
     call PRINT_STRING
     POP_ALL
     ret
@@ -3115,7 +3071,7 @@ DRAW_TEXT_BOX PROC
     PUSH_ALL
     mov  di, cx                 ; DI = largura total
     mov  si, OFFSET box_chars
-    mov  ah, BOX_ROWS           ; AH = linhas restantes da caixa
+    mov  ah, BOX_ROWS
 dtb_row:
     push dx
     lodsb                       ; lado esquerdo
@@ -3162,10 +3118,8 @@ GET_KEY_NB ENDP
 
 ;------------------------------------------------------------------------------
 ; GET_FRAME_KEY
-; Funcao : le todas as teclas pendentes sem esperar e escolhe uma para o
-;          quadro. Esvaziar o buffer evita que a repeticao do BIOS acumule
-;          teclas e o jipe continue andando depois de soltar a seta.
-;          Prioridade: ESC (retorna na hora) > CIMA > tecla mais recente.
+; Funcao : consome teclas pendentes para evitar comandos antigos em quadros futuros.
+;          Prioridade: ESC (retorno imediato) > CIMA > tecla mais recente.
 ; Entrada: nenhuma
 ; Saida  : AX = 0 se nao ha tecla; senao AH = scan code, AL = ASCII
 ; Usa    : AX (saida); BX preservado
@@ -3176,7 +3130,7 @@ GET_FRAME_KEY PROC
 gfk_next:
     call GET_KEY_NB
     or   ax, ax
-    jz   gfk_done               ; buffer vazio
+    jz   gfk_done
     cmp  ah, KEY_ESC
     je   gfk_keep               ; ESC: devolve sem ler o restante
     cmp  bh, KEY_UP
@@ -3210,7 +3164,6 @@ KBD_INSTALL PROC
     mov  al, KEY_RELEASED
     cld
     rep  stosb
-    ; guarda o vetor original
     mov  ah, DOS_GET_VECTOR
     mov  al, KBD_INT
     int  21h                    ; ES:BX = rotina atual
@@ -3253,10 +3206,8 @@ KBD_REMOVE ENDP
 
 ;------------------------------------------------------------------------------
 ; KBD_ISR
-; Funcao : rotina da INT 09h. Le o scan code na porta do teclado, marca a
-;          tecla como pressionada ou solta em key_state e encadeia o handler
-;          original (que coloca a tecla no buffer do BIOS e envia o EOI).
-;          O prefixo das teclas estendidas (E0h) e ignorado.
+; Funcao : atualiza key_state pelo scan code da porta 60h; ignora o prefixo E0h.
+;          Encadeia o handler original, responsavel pelo buffer do BIOS e pelo EOI.
 ; Entrada: interrupcao de hardware (DS desconhecido)
 ; Saida  : key_state atualizado (registradores e flags preservados)
 ; Usa    : AX, BX, DS (restaurados)
@@ -3278,7 +3229,7 @@ KBD_ISR PROC FAR
     jz   ki_store
     mov  ah, KEY_RELEASED
 ki_store:
-    mov  [key_state + bx], ah    ; enderecamento indireto pela tabela
+    mov  [key_state + bx], ah
 ki_chain:
     pushf                       ; simula INT para o handler original
     call dword ptr [old_kbd_int]
